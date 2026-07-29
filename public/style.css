@@ -61,6 +61,8 @@ button.ghost:hover{opacity:1}
 .help b{color:var(--accent)}
 .footer{font-size:10.5px;opacity:.4;letter-spacing:1px}
 
+.copy-link{margin:0 0 12px;font-size:12px}
+.copy-link.copied{color:#6ce29a;border-color:#6ce29a}
 .lobby-count{font-size:10.5px;letter-spacing:1.5px;opacity:.55;margin:2px 0 8px}
 .lobby-count span{color:var(--accent);opacity:.9}
 .lobby-players{display:flex;flex-direction:column;gap:8px;margin:6px 0 14px}

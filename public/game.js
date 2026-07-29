@@ -595,6 +595,19 @@ function joinOnline(){
 // online turn handoff: when actor finishes, it sends shotdone; server then emits turn.
 // Non-actors need to run afterShotSettled without sending. We detect settle in update().
 
+// copy invite link
+function inviteUrl(){ return location.origin+location.pathname+"#"+(net.room||el("lobbyCode").textContent); }
+el("copyLinkBtn").addEventListener("click",async()=>{
+  const url=inviteUrl(), btn=el("copyLinkBtn"), was=btn.textContent;
+  let ok=false;
+  try{ await navigator.clipboard.writeText(url); ok=true; }
+  catch{ try{ const ta=document.createElement("textarea"); ta.value=url; ta.style.position="fixed"; ta.style.opacity="0";
+    document.body.appendChild(ta); ta.select(); ok=document.execCommand("copy"); document.body.removeChild(ta); }catch{} }
+  btn.textContent = ok ? "✓ link copied!" : "⚠ copy failed — "+url;
+  btn.classList.toggle("copied",ok);
+  clearTimeout(btn._t); btn._t=setTimeout(()=>{ btn.textContent=was; btn.classList.remove("copied"); }, 1800);
+});
+
 // lobby chat
 el("chatForm").addEventListener("submit",(e)=>{
   e.preventDefault();
