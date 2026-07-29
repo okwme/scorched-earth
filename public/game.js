@@ -503,7 +503,7 @@ function startGame(seed, players, turn, wind){
 
 // ---------- networking ----------
 const net = {
-  ws:null, room:null, connected:false, players:[], host:false, retry:0,
+  ws:null, room:null, connected:false, players:[], host:false, retry:0, max:6,
   connect(){
     const url=window.SCORCHED_CONFIG.serverUrl;
     setNetStatus("connecting…");
@@ -518,10 +518,13 @@ const net = {
   handle(m){
     switch(m.type){
       case "joined":
-        this.room=m.room; this.host=m.host; G.myId=m.id;
+        this.room=m.room; this.host=m.host; G.myId=m.id; this.max=m.max||6;
         el("lobbyCode").textContent=m.room; location.hash=m.room;
+        el("chatLog").innerHTML="";
         showScreen("lobby"); this.renderLobby(m.players);
+        addChat({system:true, text:`you joined room ${m.room}`});
         break;
+      case "chat": addChat(m); break;
       case "roster": this.players=m.players; this.host=m.players.find(p=>p.id===G.myId)?.host; this.renderLobby(m.players); break;
       case "start":
         G.online=true;
@@ -552,16 +555,33 @@ const net = {
   },
   renderLobby(players){
     this.players=players||[];
+    const n=this.players.length, max=this.max||6;
+    el("lobbyCount").textContent=`${n} / ${max}`;
     const box=el("lobbyPlayers"); box.innerHTML="";
-    this.players.forEach((p,i)=>{ const d=document.createElement("div"); d.className="lp";
-      d.innerHTML=`<span class="dot" style="background:${p.color}"></span><span>${p.name}</span>${p.host?'<span class="host">HOST</span>':''}`; box.appendChild(d); });
+    this.players.forEach((p)=>{ const d=document.createElement("div"); d.className="lp";
+      const you=p.id===G.myId?'<span class="you">YOU</span>':'';
+      d.innerHTML=`<span class="dot" style="background:${p.color}"></span><span class="nm">${esc(p.name)}</span>${you}${p.host?'<span class="host">HOST</span>':''}`; box.appendChild(d); });
+    for(let i=n;i<max;i++){ const d=document.createElement("div"); d.className="lp empty";
+      d.innerHTML=`<span class="dot"></span><span class="nm">empty slot</span>`; box.appendChild(d); }
     const meHost=this.players.find(p=>p.id===G.myId)?.host;
-    el("startBtn").classList.toggle("hidden",!meHost || this.players.length<2);
-    el("lobbyWait").classList.toggle("hidden", !!meHost);
-    el("lobbyWait").textContent=this.players.length<2?"waiting for another player to join…":"waiting for host to launch…";
-    if(meHost && this.players.length<2){ el("startBtn").classList.add("hidden"); el("lobbyWait").classList.remove("hidden"); el("lobbyWait").textContent="waiting for another player… (share the room code)"; }
+    el("startBtn").classList.toggle("hidden",!meHost || n<2);
+    el("lobbyWait").classList.toggle("hidden", !!(meHost && n>=2));
+    el("lobbyWait").textContent = n<2
+      ? "waiting for another player… (share the room code)"
+      : (meHost ? "" : "waiting for host to launch…");
   },
 };
+function esc(s){ return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function addChat(m){
+  const log=el("chatLog"); if(!log) return;
+  const d=document.createElement("div");
+  if(m.system){ d.className="cm sys"; d.textContent=m.text; }
+  else{ d.className="cm"; const mine=m.id===G.myId;
+    d.innerHTML=`<b style="color:${m.color||'#9fb2c8'}">${esc(m.name||"?")}${mine?" (you)":""}</b> ${esc(m.text)}`; }
+  log.appendChild(d);
+  while(log.childNodes.length>60) log.removeChild(log.firstChild);
+  log.scrollTop=log.scrollHeight;
+}
 function setNetStatus(t,err,ok){ const s=el("netStatus"); s.textContent=t; s.className="status"+(err?" err":ok?" ok":""); }
 
 function joinOnline(){
@@ -574,6 +594,15 @@ function joinOnline(){
 
 // online turn handoff: when actor finishes, it sends shotdone; server then emits turn.
 // Non-actors need to run afterShotSettled without sending. We detect settle in update().
+
+// lobby chat
+el("chatForm").addEventListener("submit",(e)=>{
+  e.preventDefault();
+  const inp=el("chatInput"), text=inp.value.trim();
+  if(!text) return;
+  if(net.connected) net.send({type:"chat", text});
+  inp.value="";
+});
 
 // ---------- boot ----------
 buildWeaponSelect(); bindControls(); initMenu();

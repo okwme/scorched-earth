@@ -61,11 +61,40 @@ button.ghost:hover{opacity:1}
 .help b{color:var(--accent)}
 .footer{font-size:10.5px;opacity:.4;letter-spacing:1px}
 
-.lobby-players{display:flex;flex-direction:column;gap:8px;margin:6px 0 18px}
+.lobby-count{font-size:10.5px;letter-spacing:1.5px;opacity:.55;margin:2px 0 8px}
+.lobby-count span{color:var(--accent);opacity:.9}
+.lobby-players{display:flex;flex-direction:column;gap:8px;margin:6px 0 14px}
 .lp{display:flex;align-items:center;gap:10px;background:#0b111d;border:1px solid var(--line);
   border-radius:8px;padding:10px 12px;font-size:13px}
 .lp .dot{width:14px;height:14px;border-radius:3px;flex:none}
+.lp .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lp .you{font-size:9px;letter-spacing:1px;opacity:.6;background:rgba(120,160,220,.16);
+  padding:2px 5px;border-radius:4px}
 .lp .host{margin-left:auto;font-size:10px;opacity:.6;letter-spacing:1px}
+.lp .you+.host{margin-left:8px}
+.lp.empty{opacity:.4;border-style:dashed;background:transparent}
+.lp.empty .dot{background:transparent;border:1px dashed var(--line)}
+.lp.empty .nm{font-style:italic;opacity:.7}
+
+/* waiting pulse */
+#lobbyWait:not(.hidden){animation:pulse 1.6s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.45}50%{opacity:.9}}
+
+/* lobby chat */
+.chat{margin:4px 0 14px;text-align:left}
+.chat-log{height:118px;overflow-y:auto;background:#0b111d;border:1px solid var(--line);
+  border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.55;display:flex;
+  flex-direction:column;gap:3px}
+.chat-log .cm{word-break:break-word}
+.chat-log .cm b{font-weight:700}
+.chat-log .cm.sys{opacity:.5;font-style:italic;font-size:11px}
+.chat-log::-webkit-scrollbar{width:6px}
+.chat-log::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px}
+.chat-form{display:flex;gap:8px;margin-top:8px}
+.chat-form input{flex:1;min-width:0;background:#0b111d;border:1px solid var(--line);
+  color:var(--ink);border-radius:8px;padding:9px 11px;font-family:var(--mono);font-size:13px}
+.chat-form input:focus{outline:none;border-color:var(--accent)}
+.chat-form button{flex:none}
 
 /* ---------- In-game HUD ---------- */
 #hud{position:absolute;inset:0;z-index:20;pointer-events:none}

@@ -111,9 +111,17 @@
     <div class="menu-card">
       <h2>ROOM <span id="lobbyCode">—</span></h2>
       <p class="tag">Share this code. Game starts when the host launches.</p>
+      <div class="lobby-count">PLAYERS <span id="lobbyCount">0 / 6</span></div>
       <div id="lobbyPlayers" class="lobby-players"></div>
       <button id="startBtn" class="primary hidden">LAUNCH BATTLE</button>
       <div id="lobbyWait" class="status">waiting for host to launch…</div>
+      <div class="chat">
+        <div id="chatLog" class="chat-log" aria-live="polite"></div>
+        <form id="chatForm" class="chat-form" autocomplete="off">
+          <input id="chatInput" type="text" maxlength="200" placeholder="say something…" />
+          <button type="submit" class="ghost">send</button>
+        </form>
+      </div>
       <button id="leaveBtn" class="ghost">leave</button>
     </div>
   </div>

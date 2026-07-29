@@ -75,8 +75,9 @@ wss.on("connection", (ws) => {
       }
       me = { id:uid(), name:(m.name||"Tank").slice(0,12), color:COLORS[room.players.length%COLORS.length], ws, host:room.players.length===0, alive:true, slot:room.players.length };
       room.players.push(me); myRoom=room; ws._rc=rc;
-      send(ws, { type:"joined", room:rc, id:me.id, host:me.host, players:roster(room) });
+      send(ws, { type:"joined", room:rc, id:me.id, host:me.host, players:roster(room), max:MAX_PLAYERS });
       broadcast(room, { type:"roster", players:roster(room) }, ws);
+      broadcast(room, { type:"chat", system:true, text:`${me.name} joined` }, ws);
       return;
     }
 
@@ -85,6 +86,13 @@ wss.on("connection", (ws) => {
     if (m.type === "start") {
       if (!me.host || myRoom.started || myRoom.players.length<2) return;
       startGame(myRoom);
+      return;
+    }
+
+    if (m.type === "chat") {
+      const text = (typeof m.text==="string" ? m.text : "").trim().slice(0,200);
+      if (!text) return;
+      broadcast(myRoom, { type:"chat", id:me.id, name:me.name, color:me.color, text });
       return;
     }
 
@@ -133,6 +141,7 @@ wss.on("connection", (ws) => {
     if (myRoom.turnPtr>=myRoom.players.length) myRoom.turnPtr=0;
     if (!myRoom.started){
       broadcast(myRoom, { type:"roster", players:roster(myRoom) });
+      broadcast(myRoom, { type:"chat", system:true, text:`${me.name} left` });
     } else {
       broadcast(myRoom, { type:"left", id:me.id, players:roster(myRoom) });
       if (aliveCount(myRoom) <= 1){
