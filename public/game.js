@@ -514,7 +514,7 @@ const net = {
     this.ws.onmessage=(ev)=>{ let m; try{m=JSON.parse(ev.data);}catch{return;} this.handle(m); };
   },
   _reconnect(){ if(this.retry>4) return; this.retry++; setTimeout(()=>{ if(!this.connected) this.connect(); }, 1500*this.retry); },
-  send(o){ if(this.ws&&this.ws.readyState===1){ o.room=this.room; this.ws.send(JSON.stringify(o)); } },
+  send(o){ if(this.ws&&this.ws.readyState===1){ if(o.room===undefined) o.room=this.room; this.ws.send(JSON.stringify(o)); } },
   handle(m){
     switch(m.type){
       case "joined":
