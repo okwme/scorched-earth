@@ -320,7 +320,17 @@ function drawAimPreview(){
   const p=fireProjectile(t, weaponById(t.weapon), G.wind);
   ctx.save(); ctx.setLineDash([2,7]); ctx.strokeStyle="rgba(255,255,255,.4)"; ctx.lineWidth=1.5; ctx.beginPath();
   ctx.moveTo(p.x,p.y);
-  for(let i=0;i<70;i++){ p.vy+=GRAV; p.vx+=p.wind*WIND_SCALE; p.x+=p.vx*2; p.y+=p.vy*2; if(p.y>H||p.x<0||p.x>W) break; ctx.lineTo(p.x,p.y); }
+  // integrate with the exact same substep math as stepProjectile so the
+  // guide lands where the shell actually lands; stop at first impact.
+  outer: for(let i=0;i<240;i++){
+    for(let s=0;s<SUBSTEPS;s++){
+      p.vy+=GRAV; p.vx+=p.wind*WIND_SCALE; p.x+=p.vx; p.y+=p.vy;
+      if(p.x<0||p.x>=W||p.y>=H) break outer;
+      if(p.y>=G.ground[clamp(Math.round(p.x),0,W-1)]) break outer;
+    }
+    ctx.lineTo(p.x,p.y);
+  }
+  ctx.lineTo(p.x,p.y);
   ctx.stroke(); ctx.restore();
 }
 function drawProjectile(){
