@@ -430,23 +430,28 @@ function maybeAiTurn(){
 }
 function aiPlay(){
   const t=currentTank(); if(!t||!t.ai||G.phase!=="aim") return;
-  // pick a living target
+  // target the weakest/closest living opponent
   const targets=G.tanks.filter(x=>x.alive && x!==t);
   if(!targets.length) return;
-  const tgt=targets[Math.floor(Math.random()*targets.length)];
-  // aim toward target, solve rough ballistic, add error
-  const dir = tgt.x>t.x?1:-1;
-  let bestAngle= dir>0?45:135, bestPow=60, bestErr=1e9;
-  for(let a=15;a<=165;a+=5){ for(let pw=30;pw<=100;pw+=8){
-    const err=simulateError(t,a,pw,tgt);
-    if(err<bestErr){bestErr=err;bestAngle=a;bestPow=pw;}
+  targets.sort((a,b)=> (a.health - b.health) || (Math.abs(a.x-t.x)-Math.abs(b.x-t.x)));
+  const tgt = Math.random()<0.7 ? targets[0] : targets[Math.floor(Math.random()*targets.length)];
+  // coarse search then refine around the best solution
+  let bestAngle=tgt.x>t.x?50:130, bestPow=60, bestErr=1e9;
+  for(let a=12;a<=168;a+=3){ for(let pw=25;pw<=100;pw+=4){
+    const err=simulateError(t,a,pw,tgt); if(err<bestErr){bestErr=err;bestAngle=a;bestPow=pw;}
   }}
-  // human-like imprecision
-  t.angle=clamp(bestAngle+(Math.random()*2-1)*7,0,180);
-  t.power=clamp(bestPow+(Math.random()*2-1)*8,5,100);
-  t.weapon=Math.random()<0.25?"missile":"baby";
+  for(let a=bestAngle-3;a<=bestAngle+3;a+=1){ for(let pw=bestPow-4;pw<=bestPow+4;pw+=1){
+    const aa=clamp(a,0,180), pp=clamp(pw,5,100); const err=simulateError(t,aa,pp,tgt);
+    if(err<bestErr){bestErr=err;bestAngle=aa;bestPow=pp;}
+  }}
+  // small imprecision so it's beatable but competent (tighter than the splash radius)
+  t.angle=clamp(bestAngle+(Math.random()*2-1)*2.5,0,180);
+  t.power=clamp(bestPow+(Math.random()*2-1)*3,5,100);
+  // pick a weapon that can actually reach: bigger blast if the aim is loose
+  const r=Math.random();
+  t.weapon = bestErr>34 ? (r<0.5?"nuke":"missile") : (r<0.5?"missile":r<0.8?"baby":"tri");
   syncHudFromTank(t);
-  setTimeout(()=>{ if(G.phase==="aim") startShot(t); }, 500);
+  setTimeout(()=>{ if(G.phase==="aim") startShot(t); }, 450);
 }
 function simulateError(t, angle, power, tgt){
   const th=angle*Math.PI/180, sp=power*POWER_SCALE;
