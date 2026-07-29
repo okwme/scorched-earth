@@ -1,0 +1,579 @@
+/* SCORCHED — a browser artillery duel inspired by Scorched Earth (1991).
+   Single-file client: terrain, physics, rendering, input, AI, and netcode.
+   Multiplayer model: the acting player is authoritative for its shot and
+   broadcasts a full snapshot each turn, so no cross-client desync is possible.
+   The fly.io relay only orchestrates rooms, turn order and wind. */
+(() => {
+"use strict";
+
+// ---------- constants ----------
+const W = 1280, H = 720;
+const GRAV = 0.30;
+const POWER_SCALE = 0.19;
+const WIND_SCALE = 0.00055;
+const TANK_R = 11;
+const SUBSTEPS = 2;
+const COLORS = ["#4da3ff","#ff5d5d","#5be08a","#ffcf4d","#c98bff","#ff9d4d","#4de0d0","#ff7bd0"];
+
+const WEAPONS = [
+  { id:"baby",   name:"Baby Missile", radius:24, dmg:34 },
+  { id:"missile",name:"Missile",      radius:40, dmg:55 },
+  { id:"nuke",   name:"Nuke",         radius:78, dmg:100 },
+  { id:"tri",    name:"Tri-Blast",    radius:26, dmg:30, cluster:3 },
+];
+const weaponById = (id) => WEAPONS.find(w => w.id === id) || WEAPONS[0];
+
+// ---------- deterministic RNG ----------
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function hashSeed(str){let h=2166136261;for(let i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619);}return h>>>0;}
+
+// ---------- canvas ----------
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+let view = { scale:1, ox:0, oy:0, dpr:1 };
+function resize(){
+  const dpr = Math.min(window.devicePixelRatio||1, 2);
+  const cw = window.innerWidth, ch = window.innerHeight;
+  canvas.width = Math.floor(cw*dpr); canvas.height = Math.floor(ch*dpr);
+  canvas.style.width = cw+"px"; canvas.style.height = ch+"px";
+  const scale = Math.min(cw/W, ch/H);
+  view = { scale, ox:(cw-W*scale)/2, oy:(ch-H*scale)/2, dpr };
+}
+window.addEventListener("resize", resize); resize();
+function toWorld(clientX, clientY){
+  const r = canvas.getBoundingClientRect();
+  return { x:(clientX-r.left-view.ox)/view.scale, y:(clientY-r.top-view.oy)/view.scale };
+}
+
+// ---------- game state ----------
+const G = {
+  mode:"menu",       // menu | playing
+  online:false,
+  ground:new Float32Array(W),
+  tanks:[],
+  turn:0,            // index into tanks (turn order == tank order)
+  wind:0,
+  seed:0,
+  phase:"aim",       // aim | flying | settle | over
+  proj:null,         // {x,y,vx,vy,trail,weapon,ownerColor}
+  pending:[],        // queued cluster projectiles
+  explosions:[],
+  particles:[],
+  myId:null,         // online: my player id
+  winner:null,
+  animMsgT:0,
+};
+
+// ---------- terrain ----------
+function genTerrain(seed){
+  const rnd = mulberry32(seed);
+  // layered sine hills + jitter, then smooth
+  const layers = [];
+  const nL = 5;
+  for(let i=0;i<nL;i++){
+    layers.push({ amp:(H*0.13)/(i*0.7+1), freq:(0.4+i*0.9)*(1/W)*Math.PI*2, phase:rnd()*Math.PI*2 });
+  }
+  const base = H*0.62 + (rnd()-0.5)*H*0.12;
+  const g = G.ground;
+  for(let x=0;x<W;x++){
+    let y = base;
+    for(const l of layers) y += Math.sin(x*l.freq + l.phase)*l.amp;
+    g[x] = y;
+  }
+  // smoothing pass
+  for(let k=0;k<2;k++){
+    let prev=g[0];
+    for(let x=1;x<W-1;x++){ const cur=g[x]; g[x]=(prev+cur*2+g[x+1])/4; prev=cur; }
+  }
+  for(let x=0;x<W;x++) g[x]=clamp(g[x], H*0.28, H-24);
+}
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+
+// ---------- tank placement (deterministic from seed) ----------
+function placeTanks(players, seed){
+  const rnd = mulberry32(seed ^ 0x9e3779b9);
+  const n = players.length;
+  G.tanks = players.map((p,i)=>{
+    const slotW = W/(n+1);
+    const jitter = (rnd()-0.5)*slotW*0.5;
+    let x = clamp(Math.round(slotW*(i+1)+jitter), 40, W-40);
+    return {
+      id:p.id, name:p.name, color:p.color, ai:!!p.ai,
+      x, y:G.ground[x], angle:x<W/2?55:125, power:58,
+      weapon:"baby", health:100, alive:true,
+    };
+  });
+  // ensure tanks not overlapping too closely — flatten a small pad under each
+  for(const t of G.tanks){ flattenUnder(t.x, 14); t.y=G.ground[t.x]; }
+}
+function flattenUnder(cx, half){
+  const h = G.ground[clamp(cx,0,W-1)];
+  for(let x=cx-half;x<=cx+half;x++){ const xi=clamp(x,0,W-1); G.ground[xi]=Math.max(G.ground[xi],h-1); if(G.ground[xi]<h) G.ground[xi]=h; }
+}
+
+// ---------- physics ----------
+function fireProjectile(tank, weapon, wind){
+  const th = tank.angle*Math.PI/180;
+  const speed = tank.power*POWER_SCALE;
+  const bx = tank.x + Math.cos(th)*18;
+  const by = tank.y-9 - Math.sin(th)*18;
+  return {
+    x:bx, y:by, vx:Math.cos(th)*speed, vy:-Math.sin(th)*speed,
+    trail:[], weapon, wind, ownerColor:tank.color, ownerId:tank.id, alive:true,
+  };
+}
+function stepProjectile(p){
+  for(let s=0;s<SUBSTEPS;s++){
+    p.vy += GRAV; p.vx += p.wind*WIND_SCALE;
+    p.x += p.vx; p.y += p.vy;
+    p.trail.push(p.x,p.y); if(p.trail.length>120) p.trail.splice(0,2);
+    // out of bounds sideways or below floor => miss / detonate on floor
+    if(p.x<0||p.x>=W){ p.alive=false; return {miss:true}; }
+    if(p.y>=H){ return {hit:{x:clamp(p.x,0,W-1),y:H}}; }
+    // terrain collision
+    const gx = clamp(Math.round(p.x),0,W-1);
+    if(p.y>=G.ground[gx]) return {hit:{x:p.x,y:G.ground[gx]}};
+    // direct tank hit
+    for(const t of G.tanks){ if(!t.alive) continue; const dx=t.x-p.x, dy=(t.y-8)-p.y; if(dx*dx+dy*dy < (TANK_R+3)*(TANK_R+3)) return {hit:{x:p.x,y:p.y}}; }
+  }
+  return {};
+}
+
+function detonate(cx, cy, weapon){
+  const R = weapon.radius;
+  G.explosions.push({ x:cx, y:cy, r:0, max:R, t:0, color:"#ffdca0" });
+  spawnParticles(cx, cy, R);
+  // carve terrain
+  const x0=Math.max(0,Math.floor(cx-R)), x1=Math.min(W-1,Math.ceil(cx+R));
+  for(let x=x0;x<=x1;x++){
+    const dx=x-cx; const under=R*R-dx*dx; if(under<=0) continue;
+    const h=Math.sqrt(under); const top=cy-h, bot=cy+h;
+    if(top<=G.ground[x] && bot>G.ground[x]) G.ground[x]=Math.min(H, bot);
+  }
+  // damage tanks
+  for(const t of G.tanks){
+    if(!t.alive) continue;
+    const dx=t.x-cx, dy=(t.y-8)-cy; const d=Math.sqrt(dx*dx+dy*dy);
+    if(d < R+TANK_R){ const dmg=weapon.dmg*(1-d/(R+TANK_R)); if(dmg>0){ t.health-=dmg; } }
+  }
+  // settle tanks onto (possibly lowered) ground with fall damage
+  for(const t of G.tanks){
+    if(!t.alive) continue;
+    const g=G.ground[clamp(Math.round(t.x),0,W-1)];
+    if(g>t.y+1){ const drop=g-t.y; t.y=g; if(drop>10) t.health-=Math.min(drop*0.18,35); }
+  }
+  // deaths
+  for(const t of G.tanks){ if(t.alive && t.health<=0){ t.health=0; t.alive=false; bigBoom(t.x,t.y); } }
+}
+function bigBoom(x,y){ G.explosions.push({x,y,r:0,max:70,t:0,color:"#ff8a4a"}); spawnParticles(x,y,70); }
+
+function spawnParticles(x,y,r){
+  const n=Math.min(46, 10+Math.floor(r*0.5));
+  const rnd=Math.random;
+  for(let i=0;i<n;i++){ const a=rnd()*Math.PI*2, sp=rnd()*(2+r*0.05); G.particles.push({x,y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp-1,life:1,col:rnd()<0.5?"#ffcf4d":"#ff5d5d"}); }
+}
+
+// ---------- turn flow ----------
+function beginShot(tank){
+  const w=weaponById(tank.weapon);
+  const first=fireProjectile(tank, w, G.wind);
+  G.proj=first; G.phase="flying";
+  if(w.cluster){
+    G.pending=[];
+    for(let i=1;i<w.cluster;i++){
+      const jt={...tank, angle:tank.angle+(i-(w.cluster-1)/2)*6};
+      G.pending.push(fireProjectile(jt, w, G.wind));
+    }
+  } else G.pending=[];
+}
+
+function afterShotSettled(){
+  // called locally once all projectiles + explosions done
+  const alive=G.tanks.filter(t=>t.alive);
+  if(alive.length<=1){ G.winner=alive[0]||null; G.phase="over"; showWinner(); if(G.online && isMyTurn()){ net.send({type:"shotdone", sync:snapshot(), over:true}); } return; }
+  if(G.online){
+    if(isMyTurn()) net.send({type:"shotdone", sync:snapshot(), over:false});
+    G.phase="wait";
+  } else {
+    advanceTurnLocal();
+  }
+}
+
+function advanceTurnLocal(){
+  let n=G.tanks.length, i=G.turn;
+  for(let k=0;k<n;k++){ i=(i+1)%n; if(G.tanks[i].alive){ G.turn=i; break; } }
+  G.wind=Math.round((Math.random()*2-1)*50);
+  G.phase="aim"; syncHudFromTank(currentTank());
+  maybeAiTurn();
+}
+
+function currentTank(){ return G.tanks[G.turn]; }
+function isMyTurn(){ return G.online ? (currentTank() && currentTank().id===G.myId) : !currentTank().ai; }
+
+// ---------- snapshot (authoritative sync) ----------
+function snapshot(){
+  // compress ground to int16 array -> base of numbers; send at half res
+  const step=2, gr=[];
+  for(let x=0;x<W;x+=step) gr.push(Math.round(G.ground[x]));
+  return {
+    ground:gr, step,
+    tanks:G.tanks.map(t=>({id:t.id,x:t.x,y:t.y,health:Math.round(t.health),alive:t.alive})),
+  };
+}
+function applySnapshot(s){
+  if(s.ground){ const step=s.step||2; for(let i=0;i<s.ground.length;i++){ const x0=i*step; for(let x=x0;x<Math.min(W,x0+step);x++) G.ground[x]=s.ground[i]; } }
+  if(s.tanks){ for(const st of s.tanks){ const t=G.tanks.find(t=>t.id===st.id); if(t){ t.x=st.x; t.y=st.y; t.health=st.health; t.alive=st.alive; if(!t.alive&&t.health<=0){} } } }
+}
+
+// ---------- rendering ----------
+let last=performance.now();
+function loop(now){
+  const dt=Math.min(50, now-last); last=now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+function update(dt){
+  // projectile
+  if(G.phase==="flying" && G.proj){
+    const r=stepProjectile(G.proj);
+    if(r.hit){ const w=G.proj.weapon; G.proj.alive=false; detonate(r.hit.x,r.hit.y,w); nextPendingOrSettle(); }
+    else if(r.miss){ nextPendingOrSettle(true); }
+  }
+  // explosions
+  for(const e of G.explosions){ e.t+=dt; e.r=Math.min(e.max, e.r + e.max*dt/140); }
+  G.explosions=G.explosions.filter(e=>e.t<360);
+  // particles
+  for(const p of G.particles){ p.vy+=0.12; p.x+=p.vx; p.y+=p.vy; p.life-=dt/700; }
+  G.particles=G.particles.filter(p=>p.life>0);
+  // settle -> after explosions & particles gone during flying phase
+  if(G.phase==="settle" && G.explosions.length===0){ G.phase="postshot"; afterShotSettled(); }
+  if(G.animMsgT>0){ G.animMsgT-=dt; if(G.animMsgT<=0 && G.phase!=="over"){ document.getElementById("msg").classList.remove("show"); } }
+}
+function nextPendingOrSettle(wasMiss){
+  if(G.pending && G.pending.length){ G.proj=G.pending.shift(); return; }
+  G.proj=null; G.phase="settle";
+}
+
+function render(){
+  ctx.setTransform(view.dpr,0,0,view.dpr,0,0);
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.save();
+  ctx.translate(view.ox, view.oy); ctx.scale(view.scale, view.scale);
+  // sky
+  const sky=ctx.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,"#0b1224"); sky.addColorStop(0.55,"#132239"); sky.addColorStop(1,"#243a52");
+  ctx.fillStyle=sky; ctx.fillRect(0,0,W,H);
+  drawStars();
+  if(G.mode==="playing"){
+    drawTerrain();
+    drawAimPreview();
+    drawTanks();
+    drawProjectile();
+    drawExplosions();
+    drawParticles();
+  }
+  ctx.restore();
+}
+let starCache=null;
+function drawStars(){
+  if(!starCache){ const r=mulberry32(12345); starCache=[]; for(let i=0;i<70;i++) starCache.push([r()*W,r()*H*0.5, r()*1.4+0.3, r()*0.6+0.2]); }
+  ctx.save(); for(const s of starCache){ ctx.globalAlpha=s[3]; ctx.fillStyle="#cfe0ff"; ctx.fillRect(s[0],s[1],s[2],s[2]); } ctx.restore();
+}
+function drawTerrain(){
+  ctx.beginPath(); ctx.moveTo(0,H);
+  for(let x=0;x<W;x++) ctx.lineTo(x,G.ground[x]);
+  ctx.lineTo(W,H); ctx.closePath();
+  const grd=ctx.createLinearGradient(0,H*0.3,0,H);
+  grd.addColorStop(0,"#3a2f22"); grd.addColorStop(0.5,"#2a2116"); grd.addColorStop(1,"#16110a");
+  ctx.fillStyle=grd; ctx.fill();
+  // grassy top line
+  ctx.beginPath(); ctx.moveTo(0,G.ground[0]);
+  for(let x=1;x<W;x++) ctx.lineTo(x,G.ground[x]);
+  ctx.strokeStyle="#6a8f3a"; ctx.lineWidth=2.5; ctx.stroke();
+}
+function drawTanks(){
+  for(const t of G.tanks){
+    if(!t.alive){ ctx.save(); ctx.globalAlpha=0.35; ctx.fillStyle="#111"; ctx.beginPath(); ctx.ellipse(t.x,t.y-2,TANK_R,5,0,0,Math.PI*2); ctx.fill(); ctx.restore(); continue; }
+    ctx.save(); ctx.translate(t.x, t.y);
+    // barrel
+    const th=t.angle*Math.PI/180;
+    ctx.strokeStyle=t.color; ctx.lineWidth=4; ctx.lineCap="round";
+    ctx.beginPath(); ctx.moveTo(0,-8); ctx.lineTo(Math.cos(th)*18, -8-Math.sin(th)*18); ctx.stroke();
+    // body
+    ctx.fillStyle=t.color; roundRect(-TANK_R,-8,TANK_R*2,8,3); ctx.fill();
+    ctx.fillStyle="#0c0f16"; roundRect(-TANK_R+2,-6,TANK_R*2-4,4,2); ctx.fill();
+    ctx.fillStyle=t.color; ctx.beginPath(); ctx.arc(0,-8,5,Math.PI,0); ctx.fill();
+    // hp bar
+    ctx.fillStyle="#000a"; ctx.fillRect(-14,-24,28,5);
+    ctx.fillStyle=t.health>50?"#5be08a":t.health>25?"#ffcf4d":"#ff5d5d";
+    ctx.fillRect(-13,-23,26*Math.max(0,t.health)/100,3);
+    // name
+    if(G.tanks.length<=6){ ctx.fillStyle="#cdd9ff"; ctx.font="10px monospace"; ctx.textAlign="center"; ctx.fillText(t.name,0,-28); }
+    ctx.restore();
+  }
+}
+function drawAimPreview(){
+  if(G.phase!=="aim") return;
+  const t=currentTank(); if(!t||!t.alive) return;
+  if(G.online && !isMyTurn()) return;
+  const p=fireProjectile(t, weaponById(t.weapon), G.wind);
+  ctx.save(); ctx.setLineDash([2,7]); ctx.strokeStyle="rgba(255,255,255,.4)"; ctx.lineWidth=1.5; ctx.beginPath();
+  ctx.moveTo(p.x,p.y);
+  for(let i=0;i<70;i++){ p.vy+=GRAV; p.vx+=p.wind*WIND_SCALE; p.x+=p.vx*2; p.y+=p.vy*2; if(p.y>H||p.x<0||p.x>W) break; ctx.lineTo(p.x,p.y); }
+  ctx.stroke(); ctx.restore();
+}
+function drawProjectile(){
+  const p=G.proj; if(!p) return;
+  if(p.trail.length>=4){ ctx.beginPath(); ctx.moveTo(p.trail[0],p.trail[1]); for(let i=2;i<p.trail.length;i+=2) ctx.lineTo(p.trail[i],p.trail[i+1]); ctx.strokeStyle="rgba(255,220,150,.5)"; ctx.lineWidth=1.5; ctx.stroke(); }
+  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(p.x,p.y,3,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle=p.ownerColor; ctx.beginPath(); ctx.arc(p.x,p.y,1.6,0,Math.PI*2); ctx.fill();
+}
+function drawExplosions(){
+  for(const e of G.explosions){ const a=1-e.t/360; ctx.globalAlpha=Math.max(0,a);
+    const g=ctx.createRadialGradient(e.x,e.y,0,e.x,e.y,e.r+1);
+    g.addColorStop(0,"#fff"); g.addColorStop(0.4,e.color); g.addColorStop(1,"rgba(255,80,40,0)");
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(e.x,e.y,e.r+1,0,Math.PI*2); ctx.fill(); }
+  ctx.globalAlpha=1;
+}
+function drawParticles(){ for(const p of G.particles){ ctx.globalAlpha=Math.max(0,p.life); ctx.fillStyle=p.col; ctx.fillRect(p.x,p.y,2,2);} ctx.globalAlpha=1; }
+function roundRect(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+
+// ---------- HUD ----------
+const el=(id)=>document.getElementById(id);
+function buildWeaponSelect(){ const s=el("weapon"); s.innerHTML=""; for(const w of WEAPONS){ const o=document.createElement("option"); o.value=w.id; o.textContent=w.name; s.appendChild(o);} }
+function syncHudFromTank(t){
+  if(!t) return;
+  el("angle").value=t.angle; el("angleVal").textContent=Math.round(t.angle)+"°";
+  el("power").value=t.power; el("powerVal").textContent=Math.round(t.power);
+  el("weapon").value=t.weapon;
+  updateHud();
+}
+function updateHud(){
+  const t=currentTank();
+  el("windArrow").textContent=G.wind>=0?"→":"←";
+  el("windVal").textContent=Math.abs(Math.round(G.wind));
+  const myTurn=isMyTurn() && G.phase==="aim";
+  el("turnLabel").textContent = t ? (myTurn?"YOUR TURN":`${t.name}'s turn`) : "—";
+  el("turnLabel").style.color = myTurn?"var(--accent)":"var(--ink)";
+  el("fireBtn").disabled=!myTurn;
+  const dis=!myTurn;
+  ["angle","power","weapon"].forEach(id=>el(id).disabled=dis);
+  document.querySelectorAll(".mini").forEach(b=>b.disabled=dis);
+  // player cards
+  const box=el("players"); box.innerHTML="";
+  G.tanks.forEach((t,i)=>{
+    const d=document.createElement("div"); d.className="pcard"+(t.alive?"":" dead")+(i===G.turn?" active":"");
+    d.innerHTML=`<span class="dot" style="background:${t.color}"></span><span>${t.name}</span><span class="hpbar"><i style="width:${Math.max(0,t.health)}%"></i></span>`;
+    box.appendChild(d);
+  });
+}
+function flash(text, keep){
+  const m=el("msg"); m.textContent=text; m.classList.add("show"); G.animMsgT=keep?999999:1500;
+}
+function showWinner(){
+  const w=G.winner;
+  const mine = w && (w.id===G.myId || (!G.online && !w.ai));
+  flash(w ? (mine?"🏆 YOU WIN!":`${w.name} WINS`) : "DRAW", true);
+  el("fireBtn").disabled=true;
+  ["angle","power","weapon"].forEach(id=>el(id).disabled=true);
+  document.querySelectorAll(".mini").forEach(b=>b.disabled=true);
+  if(!document.getElementById("againBtn")){
+    const b=document.createElement("button"); b.id="againBtn"; b.textContent="PLAY AGAIN";
+    b.style.cssText="position:absolute;top:58%;left:50%;transform:translateX(-50%);z-index:40;"+
+      "background:var(--accent);color:#1a1200;border:none;padding:12px 30px;border-radius:9px;"+
+      "font-family:var(--mono);font-weight:700;letter-spacing:2px;cursor:pointer;pointer-events:auto;";
+    b.onclick=()=>location.reload();
+    document.getElementById("hud").appendChild(b);
+  }
+}
+
+// ---------- input ----------
+function bindControls(){
+  el("angle").addEventListener("input",e=>{ const t=currentTank(); if(t){t.angle=+e.target.value; el("angleVal").textContent=Math.round(t.angle)+"°";}});
+  el("power").addEventListener("input",e=>{ const t=currentTank(); if(t){t.power=+e.target.value; el("powerVal").textContent=Math.round(t.power);}});
+  el("weapon").addEventListener("change",e=>{ const t=currentTank(); if(t) t.weapon=e.target.value; });
+  document.querySelectorAll(".mini").forEach(b=>b.addEventListener("click",()=>{
+    const t=currentTank(); if(!t) return; const a=b.dataset.act;
+    if(a==="angle-") t.angle=clamp(t.angle-1,0,180); if(a==="angle+") t.angle=clamp(t.angle+1,0,180);
+    if(a==="power-") t.power=clamp(t.power-1,0,100); if(a==="power+") t.power=clamp(t.power+1,0,100);
+    syncHudFromTank(t);
+  }));
+  el("fireBtn").addEventListener("click",doFire);
+  window.addEventListener("keydown",e=>{
+    if(G.mode!=="playing"||!isMyTurn()||G.phase!=="aim") return;
+    const t=currentTank(); if(!t) return; let h=false;
+    if(e.key==="ArrowLeft"){t.angle=clamp(t.angle+(e.shiftKey?5:1),0,180);h=true;}
+    if(e.key==="ArrowRight"){t.angle=clamp(t.angle-(e.shiftKey?5:1),0,180);h=true;}
+    if(e.key==="ArrowUp"){t.power=clamp(t.power+(e.shiftKey?5:1),0,100);h=true;}
+    if(e.key==="ArrowDown"){t.power=clamp(t.power-(e.shiftKey?5:1),0,100);h=true;}
+    if(e.code==="Space"){e.preventDefault();doFire();return;}
+    if(h){e.preventDefault();syncHudFromTank(t);}
+  });
+}
+function doFire(){
+  if(G.mode!=="playing"||G.phase!=="aim"||!isMyTurn()) return;
+  const t=currentTank(); if(!t||!t.alive) return;
+  if(G.online) net.send({type:"fire", angle:t.angle, power:t.power, weapon:t.weapon});
+  startShot(t);
+}
+function startShot(t){
+  G.phase="flying"; beginShot(t); el("fireBtn").disabled=true;
+  document.querySelectorAll(".mini,#angle,#power,#weapon").forEach(x=>x.disabled=true);
+}
+
+// ---------- AI ----------
+function maybeAiTurn(){
+  const t=currentTank();
+  if(!G.online && t && t.ai && t.alive && G.phase==="aim"){ setTimeout(aiPlay, 750); }
+  updateHud();
+}
+function aiPlay(){
+  const t=currentTank(); if(!t||!t.ai||G.phase!=="aim") return;
+  // pick a living target
+  const targets=G.tanks.filter(x=>x.alive && x!==t);
+  if(!targets.length) return;
+  const tgt=targets[Math.floor(Math.random()*targets.length)];
+  // aim toward target, solve rough ballistic, add error
+  const dir = tgt.x>t.x?1:-1;
+  let bestAngle= dir>0?45:135, bestPow=60, bestErr=1e9;
+  for(let a=15;a<=165;a+=5){ for(let pw=30;pw<=100;pw+=8){
+    const err=simulateError(t,a,pw,tgt);
+    if(err<bestErr){bestErr=err;bestAngle=a;bestPow=pw;}
+  }}
+  // human-like imprecision
+  t.angle=clamp(bestAngle+(Math.random()*2-1)*7,0,180);
+  t.power=clamp(bestPow+(Math.random()*2-1)*8,5,100);
+  t.weapon=Math.random()<0.25?"missile":"baby";
+  syncHudFromTank(t);
+  setTimeout(()=>{ if(G.phase==="aim") startShot(t); }, 500);
+}
+function simulateError(t, angle, power, tgt){
+  const th=angle*Math.PI/180, sp=power*POWER_SCALE;
+  let x=t.x+Math.cos(th)*18, y=t.y-9-Math.sin(th)*18;
+  let vx=Math.cos(th)*sp, vy=-Math.sin(th)*sp; let best=1e9;
+  for(let i=0;i<400;i++){ vy+=GRAV; vx+=G.wind*WIND_SCALE; x+=vx; y+=vy;
+    const d=Math.hypot(x-tgt.x,y-(tgt.y-8)); if(d<best)best=d;
+    if(x<0||x>W||y>H) break;
+    const gx=clamp(Math.round(x),0,W-1); if(y>=G.ground[gx]) break;
+  }
+  return best;
+}
+
+// ---------- menu / lobby ----------
+let myName="", pendingRoom="";
+function showScreen(s){ el("menu").classList.toggle("hidden",s!=="menu"); el("lobby").classList.toggle("hidden",s!=="lobby"); el("hud").classList.toggle("hidden",s!=="game"); }
+function initMenu(){
+  el("verTag").textContent="v"+(window.SCORCHED_CONFIG?.version||"1");
+  buildWeaponSelect();
+  document.querySelectorAll(".tab").forEach(tb=>tb.addEventListener("click",()=>{
+    document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active")); tb.classList.add("active");
+    ["online","local","help"].forEach(n=>el("tab-"+n).classList.toggle("hidden",n!==tb.dataset.tab));
+  }));
+  el("nameInput").value=localStorage.getItem("scorched_name")||"";
+  el("practiceBtn").addEventListener("click",startPractice);
+  el("joinBtn").addEventListener("click",joinOnline);
+  el("startBtn").addEventListener("click",()=>net.send({type:"start"}));
+  el("leaveBtn").addEventListener("click",()=>location.reload());
+  el("roomInput").addEventListener("input",e=>e.target.value=e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,""));
+  // auto-fill room from URL hash
+  if(location.hash.length>1) el("roomInput").value=location.hash.slice(1).toUpperCase();
+  net.connect();
+}
+
+function startPractice(){
+  const n=+el("localCount").value;
+  myName=(el("nameInput").value.trim()||"You").slice(0,12);
+  localStorage.setItem("scorched_name",myName);
+  const players=[{id:"me",name:myName,color:COLORS[0],ai:false}];
+  for(let i=1;i<n;i++) players.push({id:"ai"+i,name:"CPU-"+i,color:COLORS[i%COLORS.length],ai:true});
+  G.online=false; G.myId="me"; startGame(hashSeed("local"+n+performance.now()), players, 0, Math.round((Math.random()*2-1)*50));
+}
+
+function startGame(seed, players, turn, wind){
+  G.seed=seed; genTerrain(seed); placeTanks(players, seed);
+  G.turn=turn; G.wind=wind; G.phase="aim"; G.mode="playing"; G.winner=null; G.explosions=[]; G.particles=[]; G.proj=null; G.pending=[];
+  showScreen("game"); syncHudFromTank(currentTank()); updateHud(); maybeAiTurn();
+}
+
+// ---------- networking ----------
+const net = {
+  ws:null, room:null, connected:false, players:[], host:false, retry:0,
+  connect(){
+    const url=window.SCORCHED_CONFIG.serverUrl;
+    setNetStatus("connecting…");
+    try{ this.ws=new WebSocket(url); }catch(e){ setNetStatus("no server — practice works offline",true); return; }
+    this.ws.onopen=()=>{ this.connected=true; this.retry=0; setNetStatus("connected · ready",false,true); };
+    this.ws.onclose=()=>{ this.connected=false; if(G.mode==="playing"&&G.online){/*keep playing snapshot*/} setNetStatus("offline — practice still works",true); this._reconnect(); };
+    this.ws.onerror=()=>{ setNetStatus("server unreachable — practice works offline",true); };
+    this.ws.onmessage=(ev)=>{ let m; try{m=JSON.parse(ev.data);}catch{return;} this.handle(m); };
+  },
+  _reconnect(){ if(this.retry>4) return; this.retry++; setTimeout(()=>{ if(!this.connected) this.connect(); }, 1500*this.retry); },
+  send(o){ if(this.ws&&this.ws.readyState===1){ o.room=this.room; this.ws.send(JSON.stringify(o)); } },
+  handle(m){
+    switch(m.type){
+      case "joined":
+        this.room=m.room; this.host=m.host; G.myId=m.id;
+        el("lobbyCode").textContent=m.room; location.hash=m.room;
+        showScreen("lobby"); this.renderLobby(m.players);
+        break;
+      case "roster": this.players=m.players; this.host=m.players.find(p=>p.id===G.myId)?.host; this.renderLobby(m.players); break;
+      case "start":
+        G.online=true;
+        startGame(m.seed>>>0, m.players.map(p=>({id:p.id,name:p.name,color:p.color,ai:false})), m.turn, m.wind);
+        break;
+      case "fire": {
+        // a remote player fired — animate locally with same wind
+        const t=G.tanks.find(x=>x.id===m.by); if(t && G.turn===G.tanks.indexOf(t)){ t.angle=m.angle; t.power=m.power; t.weapon=m.weapon; startShot(t);}
+        break; }
+      case "shotdone": {
+        // authoritative snapshot from actor. Cancel any still-animating local
+        // projectile so we don't double-apply damage/terrain, then snap.
+        G.proj=null; G.pending=[]; G.explosions=[]; G.particles=[]; G.phase="wait";
+        if(m.sync) applySnapshot(m.sync);
+        updateHud();
+        break; }
+      case "turn":
+        G.turn=m.turn; G.wind=m.wind; G.phase="aim"; G.proj=null; G.pending=[]; G.explosions=[];
+        syncHudFromTank(currentTank()); updateHud();
+        break;
+      case "gameover":
+        if(G.phase==="over") break;
+        applySnapshot(m.sync||{}); G.winner=G.tanks.find(t=>t.id===m.winner)||null; G.phase="over"; showWinner();
+        break;
+      case "error": setNetStatus(m.msg||"error",true); break;
+      case "left": if(m.players) this.renderLobby(m.players); break;
+    }
+  },
+  renderLobby(players){
+    this.players=players||[];
+    const box=el("lobbyPlayers"); box.innerHTML="";
+    this.players.forEach((p,i)=>{ const d=document.createElement("div"); d.className="lp";
+      d.innerHTML=`<span class="dot" style="background:${p.color}"></span><span>${p.name}</span>${p.host?'<span class="host">HOST</span>':''}`; box.appendChild(d); });
+    const meHost=this.players.find(p=>p.id===G.myId)?.host;
+    el("startBtn").classList.toggle("hidden",!meHost || this.players.length<2);
+    el("lobbyWait").classList.toggle("hidden", !!meHost);
+    el("lobbyWait").textContent=this.players.length<2?"waiting for another player to join…":"waiting for host to launch…";
+    if(meHost && this.players.length<2){ el("startBtn").classList.add("hidden"); el("lobbyWait").classList.remove("hidden"); el("lobbyWait").textContent="waiting for another player… (share the room code)"; }
+  },
+};
+function setNetStatus(t,err,ok){ const s=el("netStatus"); s.textContent=t; s.className="status"+(err?" err":ok?" ok":""); }
+
+function joinOnline(){
+  myName=(el("nameInput").value.trim()||"Tank").slice(0,12);
+  localStorage.setItem("scorched_name",myName);
+  const room=el("roomInput").value.trim().toUpperCase();
+  if(!net.connected){ setNetStatus("still connecting to server…",true); return; }
+  net.send({type:"join", name:myName, room:room||null});
+}
+
+// online turn handoff: when actor finishes, it sends shotdone; server then emits turn.
+// Non-actors need to run afterShotSettled without sending. We detect settle in update().
+
+// ---------- boot ----------
+buildWeaponSelect(); bindControls(); initMenu();
+requestAnimationFrame(loop);
+
+// expose a tiny bit for debugging
+window.__G=G;
+})();

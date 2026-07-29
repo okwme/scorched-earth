@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>SCORCHED — artillery duel</title>
+<meta name="description" content="A browser-based multiplayer artillery game inspired by Scorched Earth (1991). Blow up your friends across deformable terrain." />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="stylesheet" href="./style.css" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%92%A5%3C/text%3E%3C/svg%3E" />
+</head>
+<body>
+<div id="app">
+  <canvas id="game"></canvas>
+
+  <!-- HUD overlay -->
+  <div id="hud" class="hidden">
+    <div id="topbar">
+      <div class="panel" id="turnInfo">
+        <span id="turnLabel">—</span>
+      </div>
+      <div class="panel" id="windPanel">
+        <span class="lbl">WIND</span>
+        <span id="windArrow">→</span>
+        <span id="windVal">0</span>
+      </div>
+      <div class="panel" id="roomPanel">
+        <span class="lbl">ROOM</span> <span id="roomCode">—</span>
+      </div>
+    </div>
+
+    <div id="controls">
+      <div class="ctl">
+        <label>ANGLE</label>
+        <div class="rowbtns">
+          <button class="mini" data-act="angle-">−</button>
+          <input id="angle" type="range" min="0" max="180" value="45" />
+          <button class="mini" data-act="angle+">+</button>
+          <span id="angleVal" class="val">45°</span>
+        </div>
+      </div>
+      <div class="ctl">
+        <label>POWER</label>
+        <div class="rowbtns">
+          <button class="mini" data-act="power-">−</button>
+          <input id="power" type="range" min="0" max="100" value="55" />
+          <button class="mini" data-act="power+">+</button>
+          <span id="powerVal" class="val">55</span>
+        </div>
+      </div>
+      <div class="ctl">
+        <label>WEAPON</label>
+        <select id="weapon"></select>
+      </div>
+      <button id="fireBtn">FIRE</button>
+    </div>
+
+    <div id="players"></div>
+    <div id="msg"></div>
+  </div>
+
+  <!-- Lobby / menu -->
+  <div id="menu">
+    <div class="menu-card">
+      <h1>SCORCHED<span class="blink">_</span></h1>
+      <p class="tag">Turn-based artillery. Angle, power, wind &amp; big explosions.<br/>Inspired by Wendell Hicken's <em>Scorched Earth</em> (1991).</p>
+
+      <div class="menu-tabs">
+        <button class="tab active" data-tab="online">ONLINE</button>
+        <button class="tab" data-tab="local">PRACTICE</button>
+        <button class="tab" data-tab="help">HOW TO</button>
+      </div>
+
+      <div class="tab-body" id="tab-online">
+        <label class="field">YOUR NAME
+          <input id="nameInput" maxlength="12" placeholder="tank commander" />
+        </label>
+        <label class="field">ROOM CODE
+          <input id="roomInput" maxlength="6" placeholder="leave blank = new room" style="text-transform:uppercase" />
+        </label>
+        <button id="joinBtn" class="primary">JOIN / CREATE ROOM</button>
+        <div id="netStatus" class="status">connecting…</div>
+      </div>
+
+      <div class="tab-body hidden" id="tab-local">
+        <label class="field">PLAYERS (you + AI)
+          <select id="localCount">
+            <option value="2">2 players (1 AI)</option>
+            <option value="3">3 players (2 AI)</option>
+            <option value="4" selected>4 players (3 AI)</option>
+          </select>
+        </label>
+        <button id="practiceBtn" class="primary">START PRACTICE</button>
+      </div>
+
+      <div class="tab-body hidden" id="tab-help">
+        <ul class="help">
+          <li>Take turns lobbing shells at rival tanks.</li>
+          <li>Set <b>ANGLE</b> (0–180°) and <b>POWER</b>, pick a <b>WEAPON</b>, then <b>FIRE</b>.</li>
+          <li><b>WIND</b> pushes shells sideways — read the arrow.</li>
+          <li>Explosions <b>deform the terrain</b> and can drop tanks.</li>
+          <li>Last tank standing wins. Keys: ← → angle, ↑ ↓ power, Space fire.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer">no install · share the room code · <span id="verTag"></span></div>
+  </div>
+
+  <!-- Lobby waiting room -->
+  <div id="lobby" class="hidden">
+    <div class="menu-card">
+      <h2>ROOM <span id="lobbyCode">—</span></h2>
+      <p class="tag">Share this code. Game starts when the host launches.</p>
+      <div id="lobbyPlayers" class="lobby-players"></div>
+      <button id="startBtn" class="primary hidden">LAUNCH BATTLE</button>
+      <div id="lobbyWait" class="status">waiting for host to launch…</div>
+      <button id="leaveBtn" class="ghost">leave</button>
+    </div>
+  </div>
+</div>
+
+<script src="./config.js"></script>
+<script src="./game.js"></script>
+</body>
+</html>
