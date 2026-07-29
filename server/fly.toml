@@ -6,9 +6,12 @@ primary_region = "iad"
 [http_service]
   internal_port = 8080
   force_https = true
-  auto_stop_machines = "stop"
+  # Rooms live in memory, so the machine must stay up while players are connected.
+  # One tiny shared-cpu/256MB machine is the minimal reliable footprint for a
+  # stateful relay; scale-to-zero would drop active games mid-session.
+  auto_stop_machines = "off"
   auto_start_machines = true
-  min_machines_running = 0
+  min_machines_running = 1
 
 [[vm]]
   size = "shared-cpu-1x"
