@@ -727,13 +727,17 @@ function initMenu(){
   }));
   el("nameInput").value=localStorage.getItem("scorched_name")||"";
   el("practiceBtn").addEventListener("click",startPractice);
-  el("joinBtn").addEventListener("click",joinOnline);
+  el("createBtn").addEventListener("click",()=>joinRoom(""));          // blank => new public room
+  el("joinBtn").addEventListener("click",()=>joinRoom(el("roomInput").value)); // typed code => private
+  el("refreshBtn").addEventListener("click",()=>net.send({type:"list"}));
   el("startBtn").addEventListener("click",()=>net.send({type:"start", rounds:+el("lobbyRounds").value||3}));
+  el("lobbyCap").addEventListener("change",()=>net.send({type:"setcap", cap:+el("lobbyCap").value||2}));
   el("shopReady").addEventListener("click",shopReadyClick);
   el("leaveBtn").addEventListener("click",()=>location.reload());
   el("roomInput").addEventListener("input",e=>e.target.value=e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,""));
-  // auto-fill room from URL hash
-  if(location.hash.length>1) el("roomInput").value=location.hash.slice(1).toUpperCase();
+  // auto-fill room from URL hash — an invite link opens the code-join drawer
+  if(location.hash.length>1){ el("roomInput").value=location.hash.slice(1).toUpperCase();
+    const dj=document.querySelector(".code-join"); if(dj) dj.open=true; }
   net.connect();
 }
 
@@ -846,12 +850,13 @@ function showMatchWinner(){
 
 // ---------- networking ----------
 const net = {
-  ws:null, room:null, connected:false, players:[], host:false, retry:0, max:6,
+  ws:null, room:null, connected:false, players:[], host:false, retry:0, max:6, cap:2,
   connect(){
     const url=window.SCORCHED_CONFIG.serverUrl;
     setNetStatus("connecting…");
     try{ this.ws=new WebSocket(url); }catch(e){ setNetStatus("no server — practice works offline",true); return; }
-    this.ws.onopen=()=>{ this.connected=true; this.retry=0; setNetStatus("connected · ready",false,true); };
+    this.ws.onopen=()=>{ this.connected=true; this.retry=0; setNetStatus("connected · ready",false,true);
+      if(!this.room) this.send({type:"list"}); }; // subscribe to the public games list while in the menu
     this.ws.onclose=()=>{ this.connected=false; if(G.mode==="playing"&&G.online){/*keep playing snapshot*/} setNetStatus("offline — practice still works",true); this._reconnect(); };
     this.ws.onerror=()=>{ setNetStatus("server unreachable — practice works offline",true); };
     this.ws.onmessage=(ev)=>{ let m; try{m=JSON.parse(ev.data);}catch{return;} this.handle(m); };
@@ -860,15 +865,17 @@ const net = {
   send(o){ if(this.ws&&this.ws.readyState===1){ if(o.room===undefined) o.room=this.room; this.ws.send(JSON.stringify(o)); } },
   handle(m){
     switch(m.type){
+      case "roomList": renderRoomList(m.rooms); break;
       case "joined":
-        this.room=m.room; this.host=m.host; G.myId=m.id; this.max=m.max||6;
+        this.room=m.room; this.host=m.host; G.myId=m.id; this.max=m.max||6; this.cap=m.cap||2;
         el("lobbyCode").textContent=m.room; location.hash=m.room;
         el("chatLog").innerHTML="";
         showScreen("lobby"); this.renderLobby(m.players);
         addChat({system:true, text:`you joined room ${m.room}`});
         break;
       case "chat": addChat(m); break;
-      case "roster": this.players=m.players; this.host=m.players.find(p=>p.id===G.myId)?.host; this.renderLobby(m.players); break;
+      case "roster": this.players=m.players; if(m.cap) this.cap=m.cap;
+        this.host=m.players.find(p=>p.id===G.myId)?.host; this.renderLobby(m.players); break;
       case "start":
         G.online=true;
         G.round=m.round||1; G.roundsTotal=m.roundsTotal||1; G.wins=m.wins||{};
@@ -915,21 +922,24 @@ const net = {
   },
   renderLobby(players){
     this.players=players||[];
-    const n=this.players.length, max=this.max||6;
-    el("lobbyCount").textContent=`${n} / ${max}`;
+    const n=this.players.length, cap=Math.max(n, this.cap||2);
+    el("lobbyCount").textContent=`${n} / ${cap}`;
     const box=el("lobbyPlayers"); box.innerHTML="";
     this.players.forEach((p)=>{ const d=document.createElement("div"); d.className="lp";
       const you=p.id===G.myId?'<span class="you">YOU</span>':'';
       d.innerHTML=`<span class="dot" style="background:${p.color}"></span><span class="nm">${esc(p.name)}</span>${you}${p.host?'<span class="host">HOST</span>':''}`; box.appendChild(d); });
-    for(let i=n;i<max;i++){ const d=document.createElement("div"); d.className="lp empty";
+    for(let i=n;i<cap;i++){ const d=document.createElement("div"); d.className="lp empty";
       d.innerHTML=`<span class="dot"></span><span class="nm">empty slot</span>`; box.appendChild(d); }
     const meHost=this.players.find(p=>p.id===G.myId)?.host;
     el("lobbyRounds").disabled=!meHost;
+    el("lobbyCap").disabled=!meHost;
+    if(this.cap) el("lobbyCap").value=String(this.cap);
     el("roundsHint").textContent = meHost ? "host sets the number of rounds" : "host chooses the number of rounds";
+    el("capHint").textContent = meHost ? "host sets the room size" : "room size set by host";
     el("startBtn").classList.toggle("hidden",!meHost || n<2);
     el("lobbyWait").classList.toggle("hidden", !!(meHost && n>=2));
     el("lobbyWait").textContent = n<2
-      ? "waiting for another player… (share the room code)"
+      ? "waiting for another player… launch as soon as one more joins"
       : (meHost ? "" : "waiting for host to launch…");
   },
 };
@@ -946,12 +956,28 @@ function addChat(m){
 }
 function setNetStatus(t,err,ok){ const s=el("netStatus"); s.textContent=t; s.className="status"+(err?" err":ok?" ok":""); }
 
-function joinOnline(){
+function joinRoom(code){
   myName=(el("nameInput").value.trim()||"Tank").slice(0,12);
   localStorage.setItem("scorched_name",myName);
-  const room=el("roomInput").value.trim().toUpperCase();
+  const room=(code||"").trim().toUpperCase();
   if(!net.connected){ setNetStatus("still connecting to server…",true); return; }
   net.send({type:"join", name:myName, room:room||null});
+}
+function renderRoomList(list){
+  const box=el("roomList"); if(!box) return;
+  box.innerHTML="";
+  if(!list || !list.length){
+    box.innerHTML='<div class="rl-empty">no open games right now — create one below</div>';
+    return;
+  }
+  list.forEach(r=>{
+    const row=document.createElement("div"); row.className="rl-row";
+    row.innerHTML=`<span class="rl-host">${esc(r.host)}</span>`+
+      `<span class="rl-meta">${r.count}/${r.cap} · ${r.rounds} rnd</span>`+
+      `<button class="rl-join" data-code="${r.code}">JOIN</button>`;
+    box.appendChild(row);
+  });
+  box.querySelectorAll(".rl-join").forEach(b=>b.addEventListener("click",()=>joinRoom(b.dataset.code)));
 }
 
 // online turn handoff: when actor finishes, it sends shotdone; server then emits turn.

@@ -13,9 +13,28 @@ const COLORS = ["#4da3ff","#ff5d5d","#5be08a","#ffcf4d","#c98bff","#ff9d4d","#4d
 const MAX_PLAYERS = 6;
 
 /** rooms: code -> { players:[{id,name,color,ws,host,alive,slot}], started, turnPtr,
- *  wind, seed, roundsTotal, round, wins:{id:count}, phase, ready:Set } */
+ *  wind, seed, roundsTotal, round, wins:{id:count}, phase, ready:Set, cap, public } */
 const rooms = new Map();
+// sockets sitting in the menu that want live updates of joinable public rooms
+const browsers = new Set();
 const clamp = (v,a,b) => v<a?a:v>b?b:v;
+
+// open public rooms that still have room for one more player
+function roomListPayload(){
+  const list = [];
+  for (const [rc, room] of rooms){
+    if (room.started || room.public===false) continue;
+    const cap = room.cap || MAX_PLAYERS;
+    if (room.players.length < 1 || room.players.length >= cap) continue;
+    const host = room.players.find(p=>p.host) || room.players[0];
+    list.push({ code:rc, host:host?host.name:"?", count:room.players.length, cap, rounds:room.roundsTotal||3 });
+  }
+  return list;
+}
+function pushRoomList(){
+  const msg = { type:"roomList", rooms:roomListPayload() };
+  for (const ws of browsers) send(ws, msg);
+}
 
 const server = http.createServer((req, res) => {
   if (req.url === "/health" || req.url === "/") {
@@ -96,32 +115,54 @@ wss.on("connection", (ws) => {
   ws.on("message", (data) => {
     let m; try { m = JSON.parse(data); } catch { return; }
 
+    // a menu client asking for (and subscribing to) the public room list
+    if (m.type === "list") {
+      browsers.add(ws);
+      send(ws, { type:"roomList", rooms:roomListPayload() });
+      return;
+    }
+
     if (m.type === "join") {
+      const wantCode = !!(m.room && m.room.trim());
       let rc = (m.room||"").toUpperCase();
       let room;
       if (rc && rooms.has(rc)) {
         room = rooms.get(rc);
         if (room.started) { send(ws,{type:"error",msg:"game already in progress"}); return; }
-        if (room.players.length>=MAX_PLAYERS){ send(ws,{type:"error",msg:"room full"}); return; }
+        if (room.players.length >= (room.cap||MAX_PLAYERS)){ send(ws,{type:"error",msg:"room full"}); return; }
       } else {
         rc = rc && !rooms.has(rc) ? rc.slice(0,6) : code();
+        // typed/linked code => private (invite only); blank => public & listed
         room = { players:[], started:false, turnPtr:0, wind:0, seed:0,
-                 roundsTotal:3, round:1, wins:{}, phase:"lobby", ready:new Set() };
+                 roundsTotal:3, round:1, wins:{}, phase:"lobby", ready:new Set(),
+                 cap:2, public:!wantCode };
         rooms.set(rc, room);
       }
       me = { id:uid(), name:(m.name||"Tank").slice(0,12), color:COLORS[room.players.length%COLORS.length], ws, host:room.players.length===0, alive:true, slot:room.players.length };
       room.players.push(me); myRoom=room; ws._rc=rc;
-      send(ws, { type:"joined", room:rc, id:me.id, host:me.host, players:roster(room), max:MAX_PLAYERS });
-      broadcast(room, { type:"roster", players:roster(room) }, ws);
+      browsers.delete(ws); // now in a room, no longer browsing
+      send(ws, { type:"joined", room:rc, id:me.id, host:me.host, players:roster(room), max:MAX_PLAYERS, cap:room.cap });
+      broadcast(room, { type:"roster", players:roster(room), cap:room.cap }, ws);
       broadcast(room, { type:"chat", system:true, text:`${me.name} joined` }, ws);
+      pushRoomList();
       return;
     }
 
     if (!myRoom || !me) return;
 
+    if (m.type === "setcap") {
+      if (!me.host || myRoom.started) return;
+      // never below the current headcount (min 2) or above the hard max
+      myRoom.cap = clamp(parseInt(m.cap,10)||MAX_PLAYERS, Math.max(2, myRoom.players.length), MAX_PLAYERS);
+      broadcast(myRoom, { type:"roster", players:roster(myRoom), cap:myRoom.cap });
+      pushRoomList();
+      return;
+    }
+
     if (m.type === "start") {
       if (!me.host || myRoom.started || myRoom.players.length<2) return;
       startGame(myRoom, m.rounds);
+      pushRoomList(); // room is now in-game -> drop it from the public list
       return;
     }
 
@@ -184,11 +225,12 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
+    browsers.delete(ws);
     if (!myRoom || !me) return;
     const idx = myRoom.players.indexOf(me);
     const wasCurrent = myRoom.started && myRoom.players[myRoom.turnPtr]?.id === me.id;
     if (idx>=0) myRoom.players.splice(idx,1);
-    if (myRoom.players.length===0){ rooms.delete(ws._rc); return; }
+    if (myRoom.players.length===0){ rooms.delete(ws._rc); pushRoomList(); return; }
     // reassign host
     if (me.host) myRoom.players[0].host = true;
     // fix turn pointer
@@ -201,8 +243,9 @@ wss.on("connection", (ws) => {
       return;
     }
     if (!myRoom.started){
-      broadcast(myRoom, { type:"roster", players:roster(myRoom) });
+      broadcast(myRoom, { type:"roster", players:roster(myRoom), cap:myRoom.cap });
       broadcast(myRoom, { type:"chat", system:true, text:`${me.name} left` });
+      pushRoomList(); // seat freed up -> reflect in public list
     } else {
       broadcast(myRoom, { type:"left", id:me.id, players:roster(myRoom) });
       if (aliveCount(myRoom) <= 1){

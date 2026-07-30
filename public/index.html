@@ -89,10 +89,24 @@
         <label class="field">YOUR NAME
           <input id="nameInput" maxlength="12" placeholder="tank commander" />
         </label>
-        <label class="field">ROOM CODE
-          <input id="roomInput" maxlength="6" placeholder="leave blank = new room" style="text-transform:uppercase" />
-        </label>
-        <button id="joinBtn" class="primary">JOIN / CREATE ROOM</button>
+
+        <div class="pub-head">
+          <span>PUBLIC GAMES</span>
+          <button id="refreshBtn" class="ghost mini-btn" title="refresh list">⟳</button>
+        </div>
+        <div id="roomList" class="room-list">
+          <div class="rl-empty">searching for open games…</div>
+        </div>
+        <button id="createBtn" class="primary">CREATE PUBLIC GAME</button>
+
+        <details class="code-join">
+          <summary>join a private room by code</summary>
+          <label class="field">ROOM CODE
+            <input id="roomInput" maxlength="6" placeholder="4-letter code" style="text-transform:uppercase" />
+          </label>
+          <button id="joinBtn" class="ghost">JOIN BY CODE</button>
+        </details>
+
         <div id="netStatus" class="status">connecting…</div>
       </div>
 
@@ -145,7 +159,17 @@
         </select>
         <span id="roundsHint" class="hint">host chooses the number of rounds</span>
       </label>
-      <div class="lobby-count">PLAYERS <span id="lobbyCount">0 / 6</span></div>
+      <label class="field rounds-field">MAX PLAYERS
+        <select id="lobbyCap">
+          <option value="2" selected>2 players</option>
+          <option value="3">3 players</option>
+          <option value="4">4 players</option>
+          <option value="5">5 players</option>
+          <option value="6">6 players</option>
+        </select>
+        <span id="capHint" class="hint">host sets the room size</span>
+      </label>
+      <div class="lobby-count">PLAYERS <span id="lobbyCount">0 / 2</span></div>
       <div id="lobbyPlayers" class="lobby-players"></div>
       <button id="startBtn" class="primary hidden">LAUNCH BATTLE</button>
       <div id="lobbyWait" class="status">waiting for host to launch…</div>
