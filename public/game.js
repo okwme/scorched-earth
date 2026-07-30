@@ -124,7 +124,7 @@ function placeTanks(players, seed){
     const jitter = (rnd()-0.5)*slotW*0.5;
     let x = clamp(Math.round(slotW*(i+1)+jitter), 40, W-40);
     return {
-      id:p.id, name:p.name, color:p.color, ai:!!p.ai,
+      id:p.id, name:p.name, color:p.color, ai:!!p.ai, skill:p.skill,
       x, y:G.ground[x], angle:x<W/2?55:125, power:58,
       weapon:"baby", health:100, alive:true,
       fuel:FUEL_MAX, wallet:ensureWallet(p.id),
@@ -486,25 +486,27 @@ function drawTanks(){
     ctx.restore();
   }
 }
+// A short muzzle tick showing only aim direction + power — NOT a landing
+// prediction. Range-finding (watch the shell, adjust, walk it in) is the game.
 function drawAimPreview(){
   if(G.phase!=="aim") return;
   const t=currentTank(); if(!t||!t.alive) return;
   if(G.online && !isMyTurn()) return;
-  const p=fireProjectile(t, weaponById(t.weapon), G.wind);
-  ctx.save(); ctx.setLineDash([2,7]); ctx.strokeStyle="rgba(255,255,255,.4)"; ctx.lineWidth=1.5; ctx.beginPath();
-  ctx.moveTo(p.x,p.y);
-  // integrate with the exact same substep math as stepProjectile so the
-  // guide lands where the shell actually lands; stop at first impact.
-  outer: for(let i=0;i<240;i++){
-    for(let s=0;s<SUBSTEPS;s++){
-      p.vy+=GRAV; p.vx+=p.wind*WIND_SCALE; p.x+=p.vx; p.y+=p.vy;
-      if(p.x<0||p.x>=W||p.y>=H) break outer;
-      if(p.y>=G.ground[clamp(Math.round(p.x),0,W-1)]) break outer;
-    }
-    ctx.lineTo(p.x,p.y);
-  }
-  ctx.lineTo(p.x,p.y);
-  ctx.stroke(); ctx.restore();
+  const th=t.angle*Math.PI/180;
+  const bx=t.x+Math.cos(th)*18, by=t.y-8-Math.sin(th)*18;   // barrel tip
+  const len=14+(clamp(t.power,5,100)/100)*52;               // power -> tick length
+  const dx=Math.cos(th), dy=-Math.sin(th);                   // aim unit vector (screen space)
+  const ex=bx+dx*len, ey=by+dy*len;
+  ctx.save();
+  ctx.strokeStyle="rgba(255,255,255,.5)"; ctx.lineWidth=2; ctx.lineCap="round"; ctx.setLineDash([3,4]);
+  ctx.beginPath(); ctx.moveTo(bx,by); ctx.lineTo(ex,ey); ctx.stroke();
+  ctx.setLineDash([]);
+  // little arrowhead so the direction reads at a glance
+  const px=-dy, py=dx, hx=ex-dx*7, hy=ey-dy*7;
+  ctx.fillStyle="rgba(255,255,255,.7)";
+  ctx.beginPath(); ctx.moveTo(ex,ey); ctx.lineTo(hx+px*4,hy+py*4); ctx.lineTo(hx-px*4,hy-py*4);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
 }
 function drawProjectile(){
   const p=G.proj; if(!p) return;
@@ -669,25 +671,39 @@ function maybeAiTurn(){
   if(!G.online && t && t.ai && t.alive && G.phase==="aim"){ setTimeout(aiPlay, 750); }
   updateHud();
 }
+// AI skill tiers. ang/pow = max ± error dialed into the final shot; wind =
+// fraction of the true wind the gunner actually compensates for (the rest
+// drifts); best = chance it picks the smartest target vs. a random one.
+const AI_SKILLS = {
+  rookie:  { label:"Rookie",  ang:13,  pow:16,  wind:0.20, best:0.45 },
+  gunner:  { label:"Gunner",  ang:7,   pow:9,   wind:0.55, best:0.60 },
+  veteran: { label:"Veteran", ang:3,   pow:4,   wind:0.85, best:0.80 },
+  cyborg:  { label:"Cyborg",  ang:0.8, pow:1.5, wind:1.00, best:0.95 },
+};
+function aiSkill(t){ return AI_SKILLS[t&&t.skill] || AI_SKILLS.gunner; }
 function aiPlay(){
   const t=currentTank(); if(!t||!t.ai||G.phase!=="aim") return;
-  // target the weakest/closest living opponent
+  const sk=aiSkill(t);
+  // target the weakest/closest living opponent — weaker gunners pick worse
   const targets=G.tanks.filter(x=>x.alive && x!==t);
   if(!targets.length) return;
   targets.sort((a,b)=> (a.health - b.health) || (Math.abs(a.x-t.x)-Math.abs(b.x-t.x)));
-  const tgt = Math.random()<0.7 ? targets[0] : targets[Math.floor(Math.random()*targets.length)];
+  const tgt = Math.random()<sk.best ? targets[0] : targets[Math.floor(Math.random()*targets.length)];
+  // the gunner only "reads" part of the wind — it solves against perceived wind,
+  // so an imperfect read leaves the shell to drift on the real wind.
+  const perceived = G.wind*sk.wind;
   // coarse search then refine around the best solution
   let bestAngle=tgt.x>t.x?50:130, bestPow=60, bestErr=1e9;
   for(let a=12;a<=168;a+=3){ for(let pw=25;pw<=100;pw+=4){
-    const err=simulateError(t,a,pw,tgt); if(err<bestErr){bestErr=err;bestAngle=a;bestPow=pw;}
+    const err=simulateError(t,a,pw,tgt,perceived); if(err<bestErr){bestErr=err;bestAngle=a;bestPow=pw;}
   }}
   for(let a=bestAngle-3;a<=bestAngle+3;a+=1){ for(let pw=bestPow-4;pw<=bestPow+4;pw+=1){
-    const aa=clamp(a,0,180), pp=clamp(pw,5,100); const err=simulateError(t,aa,pp,tgt);
+    const aa=clamp(a,0,180), pp=clamp(pw,5,100); const err=simulateError(t,aa,pp,tgt,perceived);
     if(err<bestErr){bestErr=err;bestAngle=aa;bestPow=pp;}
   }}
-  // small imprecision so it's beatable but competent (tighter than the splash radius)
-  t.angle=clamp(bestAngle+(Math.random()*2-1)*2.5,0,180);
-  t.power=clamp(bestPow+(Math.random()*2-1)*3,5,100);
+  // skill-scaled imprecision layered on top of the (wind-blind) solution
+  t.angle=clamp(bestAngle+(Math.random()*2-1)*sk.ang,0,180);
+  t.power=clamp(bestPow+(Math.random()*2-1)*sk.pow,5,100);
   // pick from owned arsenal; prefer a bigger blast when the aim is loose
   const inv=(t.wallet&&t.wallet.inv)||{};
   const owned=WEAPONS.filter(w=>w.id!=="baby" && inv[w.id]>0);
@@ -698,11 +714,12 @@ function aiPlay(){
   syncHudFromTank(t);
   setTimeout(()=>{ if(G.phase==="aim") startShot(t); }, 450);
 }
-function simulateError(t, angle, power, tgt){
+function simulateError(t, angle, power, tgt, wind){
+  if(wind===undefined) wind=G.wind;
   const th=angle*Math.PI/180, sp=power*POWER_SCALE;
   let x=t.x+Math.cos(th)*18, y=t.y-9-Math.sin(th)*18;
   let vx=Math.cos(th)*sp, vy=-Math.sin(th)*sp; let best=1e9;
-  for(let i=0;i<400;i++){ vy+=GRAV; vx+=G.wind*WIND_SCALE; x+=vx; y+=vy;
+  for(let i=0;i<400;i++){ vy+=GRAV; vx+=wind*WIND_SCALE; x+=vx; y+=vy;
     const d=Math.hypot(x-tgt.x,y-(tgt.y-8)); if(d<best)best=d;
     if(x<0||x>W||y>H) break;
     const gx=clamp(Math.round(x),0,W-1); if(y>=G.ground[gx]) break;
@@ -743,10 +760,12 @@ function initMenu(){
 
 function startPractice(){
   const n=+el("localCount").value;
+  const diff=(el("localDiff")&&el("localDiff").value)||"gunner";
+  const sk=AI_SKILLS[diff]||AI_SKILLS.gunner;
   myName=(el("nameInput").value.trim()||"You").slice(0,12);
   localStorage.setItem("scorched_name",myName);
   const players=[{id:"me",name:myName,color:COLORS[0],ai:false}];
-  for(let i=1;i<n;i++) players.push({id:"ai"+i,name:"CPU-"+i,color:COLORS[i%COLORS.length],ai:true});
+  for(let i=1;i<n;i++) players.push({id:"ai"+i,name:sk.label+"-"+i,color:COLORS[i%COLORS.length],ai:true,skill:diff});
   G.online=false; G.myId="me";
   G.wallets={}; G.wins={}; G.round=1; G.roundsTotal=clamp(+el("localRounds").value||3,1,10);
   startGame(hashSeed("local"+n+performance.now()), players, 0, Math.round((Math.random()*2-1)*50));
@@ -773,7 +792,7 @@ function localRoundEnd(winner){
 }
 function startNextRoundLocal(){
   G.round++;
-  const players=G.tanks.map(t=>({id:t.id,name:t.name,color:t.color,ai:t.ai}));
+  const players=G.tanks.map(t=>({id:t.id,name:t.name,color:t.color,ai:t.ai,skill:t.skill}));
   const turn=(G.round-1)%players.length;
   startGame(hashSeed("local"+G.round+"_"+G.seed), players, turn, Math.round((Math.random()*2-1)*50));
 }
@@ -1010,5 +1029,5 @@ buildWeaponSelect(); bindControls(); initMenu();
 requestAnimationFrame(loop);
 
 // expose a tiny bit for debugging
-window.__G=G; window.net=net;
+window.__G=G; window.net=net; window.__ai={play:aiPlay, skills:AI_SKILLS};
 })();

@@ -126,6 +126,14 @@
             <option value="10">10 rounds</option>
           </select>
         </label>
+        <label class="field">CPU SKILL
+          <select id="localDiff">
+            <option value="rookie">Rookie — sprays wildly, ignores wind</option>
+            <option value="gunner" selected>Gunner — decent, misjudges wind</option>
+            <option value="veteran">Veteran — accurate, reads wind</option>
+            <option value="cyborg">Cyborg — near-perfect</option>
+          </select>
+        </label>
         <button id="practiceBtn" class="primary">START PRACTICE</button>
       </div>
 
@@ -133,7 +141,8 @@
         <ul class="help">
           <li>Take turns lobbing shells at rival tanks.</li>
           <li>Set <b>ANGLE</b> (0–180°) and <b>POWER</b>, pick a <b>WEAPON</b>, then <b>FIRE</b>.</li>
-          <li><b>WIND</b> pushes shells sideways — read the arrow.</li>
+          <li>The muzzle tick shows only <b>direction &amp; power</b> — no landing preview. Watch where your shell lands and <b>walk the next one in</b>.</li>
+          <li><b>WIND</b> pushes shells sideways — read the arrow and compensate.</li>
           <li><b>DRIVE</b> your tank with ◀ ▶ (spends fuel) to reposition before firing.</li>
           <li>Damage earns <b>CASH</b> — spend it between rounds on bigger weapons.</li>
           <li>Win the most <b>ROUNDS</b> to take the match. Baby Missile is free &amp; unlimited.</li>
