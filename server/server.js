@@ -12,8 +12,10 @@ const PORT = process.env.PORT || 8080;
 const COLORS = ["#4da3ff","#ff5d5d","#5be08a","#ffcf4d","#c98bff","#ff9d4d","#4de0d0","#ff7bd0"];
 const MAX_PLAYERS = 6;
 
-/** rooms: code -> { players:[{id,name,color,ws,host,alive,slot}], started, turnPtr, wind, seed } */
+/** rooms: code -> { players:[{id,name,color,ws,host,alive,slot}], started, turnPtr,
+ *  wind, seed, roundsTotal, round, wins:{id:count}, phase, ready:Set } */
 const rooms = new Map();
+const clamp = (v,a,b) => v<a?a:v>b?b:v;
 
 const server = http.createServer((req, res) => {
   if (req.url === "/health" || req.url === "/") {
@@ -43,14 +45,47 @@ function nextAlive(room){
 }
 function aliveCount(room){ return room.players.filter(p=>p.alive).length; }
 
-function startGame(room){
+function startGame(room, rounds){
   room.started = true;
+  room.roundsTotal = clamp(parseInt(rounds,10)||3, 1, 10);
+  room.round = 1;
+  room.wins = {};
+  room.phase = "playing";
+  room.ready = new Set();
   room.seed = (Math.random()*0xffffffff)>>>0;
   room.turnPtr = 0;
   room.wind = pickWind();
   room.players.forEach((p,i)=>{ p.alive=true; p.slot=i; });
   const players = room.players.map(p=>({id:p.id,name:p.name,color:p.color}));
-  broadcast(room, { type:"start", seed:room.seed, players, turn:0, wind:room.wind });
+  broadcast(room, { type:"start", seed:room.seed, players, turn:0, wind:room.wind,
+    round:room.round, roundsTotal:room.roundsTotal, wins:room.wins });
+}
+
+// begin the next round of an ongoing match (fresh terrain, kept economy)
+function startNextRound(room){
+  room.round++;
+  room.phase = "playing";
+  room.ready = new Set();
+  room.seed = (Math.random()*0xffffffff)>>>0;
+  room.wind = pickWind();
+  room.turnPtr = (room.round-1) % room.players.length; // rotate who opens
+  room.players.forEach((p,i)=>{ p.alive=true; p.slot=i; });
+  const players = room.players.map(p=>({id:p.id,name:p.name,color:p.color}));
+  broadcast(room, { type:"start", seed:room.seed, players, turn:room.turnPtr, wind:room.wind,
+    round:room.round, roundsTotal:room.roundsTotal, wins:room.wins });
+}
+
+// once everyone still connected has readied up, advance
+function maybeAdvanceRound(room){
+  if(room.phase!=="shopping") return;
+  const allReady = room.players.length>0 && room.players.every(p=>room.ready.has(p.id));
+  if(allReady) startNextRound(room);
+}
+
+function matchWinnerId(room){
+  let best=null, bw=-1;
+  for(const p of room.players){ const w=room.wins[p.id]||0; if(w>bw){ bw=w; best=p.id; } }
+  return best;
 }
 
 wss.on("connection", (ws) => {
@@ -70,7 +105,8 @@ wss.on("connection", (ws) => {
         if (room.players.length>=MAX_PLAYERS){ send(ws,{type:"error",msg:"room full"}); return; }
       } else {
         rc = rc && !rooms.has(rc) ? rc.slice(0,6) : code();
-        room = { players:[], started:false, turnPtr:0, wind:0, seed:0 };
+        room = { players:[], started:false, turnPtr:0, wind:0, seed:0,
+                 roundsTotal:3, round:1, wins:{}, phase:"lobby", ready:new Set() };
         rooms.set(rc, room);
       }
       me = { id:uid(), name:(m.name||"Tank").slice(0,12), color:COLORS[room.players.length%COLORS.length], ws, host:room.players.length===0, alive:true, slot:room.players.length };
@@ -85,7 +121,15 @@ wss.on("connection", (ws) => {
 
     if (m.type === "start") {
       if (!me.host || myRoom.started || myRoom.players.length<2) return;
-      startGame(myRoom);
+      startGame(myRoom, m.rounds);
+      return;
+    }
+
+    if (m.type === "ready") {
+      if (myRoom.phase !== "shopping") return;
+      myRoom.ready.add(me.id);
+      broadcast(myRoom, { type:"readyState", ready:[...myRoom.ready] });
+      maybeAdvanceRound(myRoom);
       return;
     }
 
@@ -100,7 +144,7 @@ wss.on("connection", (ws) => {
       // only the current player may fire; relay to others for animation
       if (!myRoom.started) return;
       if (myRoom.players[myRoom.turnPtr]?.id !== me.id) return;
-      broadcast(myRoom, { type:"fire", by:me.id, angle:m.angle, power:m.power, weapon:m.weapon }, ws);
+      broadcast(myRoom, { type:"fire", by:me.id, angle:m.angle, power:m.power, weapon:m.weapon, x:m.x }, ws);
       return;
     }
 
@@ -113,12 +157,22 @@ wss.on("connection", (ws) => {
       }
       // relay snapshot to others
       broadcast(myRoom, { type:"shotdone", sync:m.sync }, ws);
-      // resolve next turn / game over
+      // resolve next turn / round over / match over
       if (aliveCount(myRoom) <= 1) {
         const winner = myRoom.players.find(p=>p.alive);
-        broadcast(myRoom, { type:"gameover", winner:winner?winner.id:null, sync:m.sync });
-        send(ws, { type:"gameover", winner:winner?winner.id:null, sync:m.sync });
-        myRoom.started=false;
+        if (winner) myRoom.wins[winner.id] = (myRoom.wins[winner.id]||0) + 1;
+        if (myRoom.round < myRoom.roundsTotal) {
+          // round done, but the match continues -> everyone visits the shop
+          myRoom.phase = "shopping";
+          myRoom.ready = new Set();
+          const msg = { type:"roundover", winnerId:winner?winner.id:null, round:myRoom.round,
+            roundsTotal:myRoom.roundsTotal, wins:myRoom.wins, sync:m.sync };
+          broadcast(myRoom, msg); send(ws, msg);
+        } else {
+          const msg = { type:"matchover", winnerId:matchWinnerId(myRoom), wins:myRoom.wins, sync:m.sync };
+          broadcast(myRoom, msg); send(ws, msg);
+          myRoom.started=false; myRoom.phase="lobby";
+        }
       } else {
         const next = nextAlive(myRoom);
         myRoom.wind = pickWind();
@@ -139,6 +193,13 @@ wss.on("connection", (ws) => {
     if (me.host) myRoom.players[0].host = true;
     // fix turn pointer
     if (myRoom.turnPtr>=myRoom.players.length) myRoom.turnPtr=0;
+    // if they were in the shop, drop their ready flag and maybe proceed
+    if (myRoom.ready) myRoom.ready.delete(me.id);
+    if (myRoom.phase==="shopping"){
+      broadcast(myRoom, { type:"left", id:me.id, players:roster(myRoom) });
+      maybeAdvanceRound(myRoom);
+      return;
+    }
     if (!myRoom.started){
       broadcast(myRoom, { type:"roster", players:roster(myRoom) });
       broadcast(myRoom, { type:"chat", system:true, text:`${me.name} left` });

@@ -24,6 +24,12 @@
         <span id="windArrow">→</span>
         <span id="windVal">0</span>
       </div>
+      <div class="panel" id="cashPanel">
+        <span class="lbl">CASH</span> <span id="cashVal">$0</span>
+      </div>
+      <div class="panel" id="roundPanel">
+        <span class="lbl">ROUND</span> <span id="roundVal">1/1</span>
+      </div>
       <div class="panel" id="roomPanel">
         <span class="lbl">ROOM</span> <span id="roomCode">—</span>
       </div>
@@ -51,6 +57,14 @@
       <div class="ctl">
         <label>WEAPON</label>
         <select id="weapon"></select>
+      </div>
+      <div class="ctl">
+        <label>MOVE · FUEL <span id="fuelVal" class="val">0</span></label>
+        <div class="rowbtns">
+          <button class="drive" data-dir="-1" title="drive left (,)">◀</button>
+          <div class="fuel"><i id="fuelFill"></i></div>
+          <button class="drive" data-dir="1" title="drive right (.)">▶</button>
+        </div>
       </div>
       <button id="fireBtn">FIRE</button>
     </div>
@@ -90,6 +104,14 @@
             <option value="4" selected>4 players (3 AI)</option>
           </select>
         </label>
+        <label class="field">ROUNDS
+          <select id="localRounds">
+            <option value="1">1 round</option>
+            <option value="3" selected>3 rounds</option>
+            <option value="5">5 rounds</option>
+            <option value="10">10 rounds</option>
+          </select>
+        </label>
         <button id="practiceBtn" class="primary">START PRACTICE</button>
       </div>
 
@@ -98,8 +120,10 @@
           <li>Take turns lobbing shells at rival tanks.</li>
           <li>Set <b>ANGLE</b> (0–180°) and <b>POWER</b>, pick a <b>WEAPON</b>, then <b>FIRE</b>.</li>
           <li><b>WIND</b> pushes shells sideways — read the arrow.</li>
-          <li>Explosions <b>deform the terrain</b> and can drop tanks.</li>
-          <li>Last tank standing wins. Keys: ← → angle, ↑ ↓ power, Space fire.</li>
+          <li><b>DRIVE</b> your tank with ◀ ▶ (spends fuel) to reposition before firing.</li>
+          <li>Damage earns <b>CASH</b> — spend it between rounds on bigger weapons.</li>
+          <li>Win the most <b>ROUNDS</b> to take the match. Baby Missile is free &amp; unlimited.</li>
+          <li>Keys: ← → angle, ↑ ↓ power, <b>, .</b> drive, Space fire.</li>
         </ul>
       </div>
     </div>
@@ -112,6 +136,15 @@
       <h2>ROOM <span id="lobbyCode">—</span></h2>
       <p class="tag">Share this code. Game starts when the host launches.</p>
       <button id="copyLinkBtn" class="ghost copy-link">📋 copy invite link</button>
+      <label class="field rounds-field">ROUNDS
+        <select id="lobbyRounds">
+          <option value="1">1 round</option>
+          <option value="3" selected>3 rounds</option>
+          <option value="5">5 rounds</option>
+          <option value="10">10 rounds</option>
+        </select>
+        <span id="roundsHint" class="hint">host chooses the number of rounds</span>
+      </label>
       <div class="lobby-count">PLAYERS <span id="lobbyCount">0 / 6</span></div>
       <div id="lobbyPlayers" class="lobby-players"></div>
       <button id="startBtn" class="primary hidden">LAUNCH BATTLE</button>
@@ -124,6 +157,18 @@
         </form>
       </div>
       <button id="leaveBtn" class="ghost">leave</button>
+    </div>
+  </div>
+
+  <!-- Between-rounds shop -->
+  <div id="shop" class="hidden">
+    <div class="menu-card shop-card">
+      <h2 id="shopTitle">ROUND OVER</h2>
+      <p class="tag" id="shopSub">Gear up for the next round</p>
+      <div id="shopScore" class="shop-score"></div>
+      <div class="shop-bar"><span>ARMORY</span><span class="cash">CASH <b id="shopCash">$0</b></span></div>
+      <div id="shopList" class="shop-list"></div>
+      <button id="shopReady" class="primary">READY</button>
     </div>
   </div>
 </div>

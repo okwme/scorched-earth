@@ -15,13 +15,29 @@ const TANK_R = 11;
 const SUBSTEPS = 2;
 const COLORS = ["#4da3ff","#ff5d5d","#5be08a","#ffcf4d","#c98bff","#ff9d4d","#4de0d0","#ff7bd0"];
 
+// economy + movement tuning
+const START_CASH   = 2500;   // seed cash each new match (round 1)
+const CASH_PER_DMG = 8;      // $ earned per point of damage dealt to enemies
+const KILL_BONUS   = 500;    // $ per enemy destroyed
+const FUEL_MAX     = 180;    // fuel refilled at the start of every round
+const DRIVE_STEP   = 6;      // px moved per drive tick (costs 1 fuel/px)
+
+// "Classic specials" arsenal. `kind` selects the detonation behaviour.
 const WEAPONS = [
-  { id:"baby",   name:"Baby Missile", radius:24, dmg:34 },
-  { id:"missile",name:"Missile",      radius:40, dmg:55 },
-  { id:"nuke",   name:"Nuke",         radius:78, dmg:100 },
-  { id:"tri",    name:"Tri-Blast",    radius:26, dmg:30, cluster:3 },
+  { id:"baby",        name:"Baby Missile", price:0,    pack:0, radius:24, dmg:34,  kind:"normal" },
+  { id:"missile",     name:"Missile",      price:200,  pack:5, radius:40, dmg:55,  kind:"normal" },
+  { id:"babynuke",    name:"Baby Nuke",    price:1500, pack:3, radius:58, dmg:80,  kind:"normal" },
+  { id:"nuke",        name:"Nuke",         price:5000, pack:1, radius:82, dmg:105, kind:"normal" },
+  { id:"mirv",        name:"MIRV",         price:4000, pack:2, radius:34, dmg:48,  kind:"mirv",    mirv:4 },
+  { id:"funky",       name:"Funky Bomb",   price:3000, pack:2, radius:26, dmg:30,  kind:"cluster", cluster:6 },
+  { id:"roller",      name:"Roller",       price:2000, pack:3, radius:42, dmg:55,  kind:"roller",  maxRoll:300 },
+  { id:"heavyroller", name:"Heavy Roller", price:6000, pack:1, radius:64, dmg:82,  kind:"roller",  maxRoll:340 },
+  { id:"napalm",      name:"Napalm",       price:5000, pack:2, radius:30, dmg:20,  kind:"napalm",  burn:16 },
+  { id:"digger",      name:"Sandhog",      price:2500, pack:3, radius:22, dmg:24,  kind:"digger",  depth:210 },
+  { id:"dirt",        name:"Dirt Clod",    price:1000, pack:3, radius:55, dmg:0,   kind:"dirt",    height:64 },
 ];
 const weaponById = (id) => WEAPONS.find(w => w.id === id) || WEAPONS[0];
+const buyableWeapons = () => WEAPONS.filter(w => w.price > 0);
 
 // ---------- deterministic RNG ----------
 function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
@@ -56,13 +72,23 @@ const G = {
   seed:0,
   phase:"aim",       // aim | flying | settle | over
   proj:null,         // {x,y,vx,vy,trail,weapon,ownerColor}
-  pending:[],        // queued cluster projectiles
+  pending:[],        // queued cluster / MIRV projectiles
   explosions:[],
   particles:[],
+  fires:[],          // napalm burning cells {x,y,life,burn}
   myId:null,         // online: my player id
   winner:null,
   animMsgT:0,
+  // economy + match state
+  wallets:{},        // persistent per-player: id -> {cash, inv:{weaponId:count}}
+  round:1,
+  roundsTotal:1,
+  wins:{},           // id -> rounds won (server-authoritative online)
+  shotDamage:0,      // damage the acting tank dealt to enemies this shot
+  shotKills:0,       // enemies the acting tank destroyed this shot
 };
+function ensureWallet(id){ if(!G.wallets[id]) G.wallets[id]={cash:START_CASH, inv:{}}; return G.wallets[id]; }
+function myTank(){ return G.tanks.find(t=>t.id===G.myId); }
 
 // ---------- terrain ----------
 function genTerrain(seed){
@@ -101,6 +127,7 @@ function placeTanks(players, seed){
       id:p.id, name:p.name, color:p.color, ai:!!p.ai,
       x, y:G.ground[x], angle:x<W/2?55:125, power:58,
       weapon:"baby", health:100, alive:true,
+      fuel:FUEL_MAX, wallet:ensureWallet(p.id),
     };
   });
   // ensure tanks not overlapping too closely — flatten a small pad under each
@@ -139,33 +166,117 @@ function stepProjectile(p){
   return {};
 }
 
+// damage a tank; tally damage/kills the ACTING tank inflicts on enemies (for cash)
+function applyDamage(t, dmg){
+  if(dmg<=0 || !t || !t.alive) return;
+  t.health-=dmg;
+  const actor=currentTank();
+  if(actor && t.id!==actor.id) G.shotDamage+=dmg;
+}
+function settleTanks(){
+  for(const t of G.tanks){
+    if(!t.alive) continue;
+    const g=G.ground[clamp(Math.round(t.x),0,W-1)];
+    if(g>t.y+1){ const drop=g-t.y; t.y=g; if(drop>10) applyDamage(t, Math.min(drop*0.18,35)); }
+  }
+}
+function applyDeaths(){
+  const actor=currentTank();
+  for(const t of G.tanks){ if(t.alive && t.health<=0){ t.health=0; t.alive=false; if(actor && t.id!==actor.id) G.shotKills++; bigBoom(t.x,t.y); } }
+}
+
+// dispatch a landed shell to the behaviour for its weapon kind
+function detonateByKind(x, y, weapon){
+  switch(weapon.kind){
+    case "cluster": detonate(x,y,weapon); spawnBomblets(x,y,weapon); break;
+    case "napalm":  detonate(x,y,weapon); spawnNapalm(x,y,weapon); break;
+    case "digger":  digTunnel(x,y,weapon); break;
+    case "dirt":    moundDirt(x,y,weapon); break;
+    default:        detonate(x,y,weapon); // normal + resolved MIRV/roller warheads
+  }
+}
+
+// standard circular blast: carve a crater + radial damage
 function detonate(cx, cy, weapon){
   const R = weapon.radius;
   G.explosions.push({ x:cx, y:cy, r:0, max:R, t:0, color:"#ffdca0" });
   spawnParticles(cx, cy, R);
-  // carve terrain
   const x0=Math.max(0,Math.floor(cx-R)), x1=Math.min(W-1,Math.ceil(cx+R));
   for(let x=x0;x<=x1;x++){
     const dx=x-cx; const under=R*R-dx*dx; if(under<=0) continue;
     const h=Math.sqrt(under); const top=cy-h, bot=cy+h;
     if(top<=G.ground[x] && bot>G.ground[x]) G.ground[x]=Math.min(H, bot);
   }
-  // damage tanks
   for(const t of G.tanks){
     if(!t.alive) continue;
     const dx=t.x-cx, dy=(t.y-8)-cy; const d=Math.sqrt(dx*dx+dy*dy);
-    if(d < R+TANK_R){ const dmg=weapon.dmg*(1-d/(R+TANK_R)); if(dmg>0){ t.health-=dmg; } }
+    if(d < R+TANK_R) applyDamage(t, weapon.dmg*(1-d/(R+TANK_R)));
   }
-  // settle tanks onto (possibly lowered) ground with fall damage
-  for(const t of G.tanks){
-    if(!t.alive) continue;
-    const g=G.ground[clamp(Math.round(t.x),0,W-1)];
-    if(g>t.y+1){ const drop=g-t.y; t.y=g; if(drop>10) t.health-=Math.min(drop*0.18,35); }
-  }
-  // deaths
-  for(const t of G.tanks){ if(t.alive && t.health<=0){ t.health=0; t.alive=false; bigBoom(t.x,t.y); } }
+  settleTanks(); applyDeaths();
 }
+
+// Funky Bomb: scatter bomblets that fly up then rain down as small blasts
+function spawnBomblets(cx, cy, weapon){
+  const n=weapon.cluster||6;
+  for(let i=0;i<n;i++){
+    const a=(-Math.PI/2)+(Math.random()-0.5)*1.9, sp=2+Math.random()*3.2;
+    G.pending.push({
+      x:cx, y:cy-6, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp-2, trail:[],
+      weapon:{...weapon, kind:"normal", radius:20, dmg:24, _col:weapon._col},
+      wind:G.wind, ownerColor:weapon._col||"#ff9d4d", ownerId:weapon._owner, alive:true,
+    });
+  }
+}
+
+// Napalm: a burning pool that flows downhill and scorches nearby tanks over time
+function spawnNapalm(cx, cy, weapon){
+  const spread=weapon.radius;
+  for(let dx=-spread;dx<=spread;dx+=3){
+    const fx=clamp(Math.round(cx+dx),0,W-1);
+    G.fires.push({ x:fx, y:G.ground[fx], life:1, burn:weapon.burn||16 });
+  }
+}
+
+// Sandhog: bore a narrow vertical shaft straight down through the terrain
+function digTunnel(cx, cy, weapon){
+  const R=weapon.radius, depth=weapon.depth||200;
+  G.explosions.push({ x:cx, y:cy, r:0, max:R, t:0, color:"#c9a06a" });
+  spawnParticles(cx, cy, R);
+  const half=Math.round(R*0.5), bottom=Math.min(H, cy+depth);
+  for(let x=Math.max(0,cx-half);x<=Math.min(W-1,cx+half);x++){ if(G.ground[x]<bottom) G.ground[x]=bottom; }
+  for(const t of G.tanks){ if(t.alive && Math.abs(t.x-cx)<R && Math.abs((t.y-8)-cy)<R+12) applyDamage(t, weapon.dmg); }
+  settleTanks(); applyDeaths();
+}
+
+// Dirt Clod: deposit a mound of terrain, burying whoever is underneath
+function moundDirt(cx, cy, weapon){
+  const R=weapon.radius, height=weapon.height||64;
+  G.explosions.push({ x:cx, y:cy, r:0, max:R*0.6, t:0, color:"#b98a55" });
+  spawnParticles(cx, cy, R*0.5);
+  const x0=Math.max(0,Math.floor(cx-R)), x1=Math.min(W-1,Math.ceil(cx+R));
+  for(let x=x0;x<=x1;x++){ const dx=(x-cx)/R; const lift=height*(1-dx*dx); if(lift>0) G.ground[x]=clamp(G.ground[x]-lift, H*0.10, H); }
+  for(const t of G.tanks){ if(t.alive && Math.abs(t.x-cx)<R) applyDamage(t, weapon.dmg); }
+  // lift buried tanks up onto the new surface
+  for(const t of G.tanks){ if(t.alive){ const g=G.ground[clamp(Math.round(t.x),0,W-1)]; if(t.y>g) t.y=g; } }
+  applyDeaths();
+}
+
 function bigBoom(x,y){ G.explosions.push({x,y,r:0,max:70,t:0,color:"#ff8a4a"}); spawnParticles(x,y,70); }
+
+// per-frame update for napalm fires (flow downhill + burn tanks in contact)
+function updateFires(dt){
+  if(!G.fires.length) return;
+  for(const f of G.fires){
+    f.life-=dt/1500;
+    const xi=clamp(Math.round(f.x),0,W-1);
+    const l=G.ground[clamp(xi-2,0,W-1)], r=G.ground[clamp(xi+2,0,W-1)];
+    if(r>l && xi<W-2) f.x+=0.6; else if(l>r && xi>1) f.x-=0.6;
+    f.y=G.ground[clamp(Math.round(f.x),0,W-1)];
+    for(const t of G.tanks){ if(t.alive && Math.abs(t.x-f.x)<TANK_R+2 && Math.abs((t.y-8)-f.y)<TANK_R+8) applyDamage(t, f.burn*dt/1000); }
+  }
+  G.fires=G.fires.filter(f=>f.life>0);
+  applyDeaths();
+}
 
 function spawnParticles(x,y,r){
   const n=Math.min(46, 10+Math.floor(r*0.5));
@@ -175,28 +286,33 @@ function spawnParticles(x,y,r){
 
 // ---------- turn flow ----------
 function beginShot(tank){
-  const w=weaponById(tank.weapon);
-  const first=fireProjectile(tank, w, G.wind);
-  G.proj=first; G.phase="flying";
-  if(w.cluster){
-    G.pending=[];
-    for(let i=1;i<w.cluster;i++){
-      const jt={...tank, angle:tank.angle+(i-(w.cluster-1)/2)*6};
-      G.pending.push(fireProjectile(jt, w, G.wind));
-    }
-  } else G.pending=[];
+  // copy the weapon def so MIRV/roller can mutate the shell without touching WEAPONS
+  const w={ ...weaponById(tank.weapon), _col:tank.color, _owner:tank.id };
+  G.shotDamage=0; G.shotKills=0;
+  G.proj=fireProjectile(tank, w, G.wind);
+  G.pending=[]; G.phase="flying";
 }
 
 function afterShotSettled(){
-  // called locally once all projectiles + explosions done
-  const alive=G.tanks.filter(t=>t.alive);
-  if(alive.length<=1){ G.winner=alive[0]||null; G.phase="over"; showWinner(); if(G.online && isMyTurn()){ net.send({type:"shotdone", sync:snapshot(), over:true}); } return; }
-  if(G.online){
-    if(isMyTurn()) net.send({type:"shotdone", sync:snapshot(), over:false});
-    G.phase="wait";
-  } else {
-    advanceTurnLocal();
+  // called locally once all projectiles + explosions + fires have finished
+  const actor=currentTank();
+  const iAmActor = G.online ? isMyTurn() : (actor && actor.id===G.myId);
+  // award cash for damage dealt this shot (always to the actor's own wallet;
+  // on non-actor clients this touches a remote wallet that's never read)
+  if(actor && actor.wallet){
+    const earned=Math.round(G.shotDamage*CASH_PER_DMG)+G.shotKills*KILL_BONUS;
+    if(earned>0){ actor.wallet.cash+=earned; if(iAmActor) flash(`+$${earned.toLocaleString()}`); }
   }
+  const alive=G.tanks.filter(t=>t.alive);
+  if(G.online){
+    // server decides turn vs round-over vs match-over
+    if(isMyTurn()) net.send({type:"shotdone", sync:snapshot(), over:alive.length<=1});
+    G.phase="wait";
+    return;
+  }
+  // local (practice) flow
+  if(alive.length<=1){ localRoundEnd(alive[0]||null); return; }
+  advanceTurnLocal();
 }
 
 function advanceTurnLocal(){
@@ -236,19 +352,75 @@ function loop(now){
 function update(dt){
   // projectile
   if(G.phase==="flying" && G.proj){
-    const r=stepProjectile(G.proj);
-    if(r.hit){ const w=G.proj.weapon; G.proj.alive=false; detonate(r.hit.x,r.hit.y,w); nextPendingOrSettle(); }
-    else if(r.miss){ nextPendingOrSettle(true); }
+    const p=G.proj;
+    if(p.rolling){ stepRoller(p); }
+    else {
+      maybeMirvSplit(p);
+      const r=stepProjectile(p);
+      if(r.hit) handleImpact(r.hit.x, r.hit.y, p);
+      else if(r.miss) nextPendingOrSettle(true);
+    }
   }
+  // napalm fires
+  updateFires(dt);
   // explosions
   for(const e of G.explosions){ e.t+=dt; e.r=Math.min(e.max, e.r + e.max*dt/140); }
   G.explosions=G.explosions.filter(e=>e.t<360);
   // particles
   for(const p of G.particles){ p.vy+=0.12; p.x+=p.vx; p.y+=p.vy; p.life-=dt/700; }
   G.particles=G.particles.filter(p=>p.life>0);
-  // settle -> after explosions & particles gone during flying phase
-  if(G.phase==="settle" && G.explosions.length===0){ G.phase="postshot"; afterShotSettled(); }
+  // settle -> once all projectiles, explosions and fires have played out
+  if(G.phase==="settle" && G.explosions.length===0 && G.fires.length===0){ G.phase="postshot"; afterShotSettled(); }
   if(G.animMsgT>0){ G.animMsgT-=dt; if(G.animMsgT<=0 && G.phase!=="over"){ document.getElementById("msg").classList.remove("show"); } }
+}
+// MIRV: at the top of its arc, split into warheads that detonate normally
+function maybeMirvSplit(p){
+  const w=p.weapon;
+  if(w.kind!=="mirv" || p.mirvDone || p.vy<0) return;
+  p.mirvDone=true;
+  const n=w.mirv||4;
+  p.weapon={...w, kind:"normal"}; // this shell becomes the centre warhead
+  for(let i=0;i<n-1;i++){
+    const spread=(i-(n-2)/2)*1.7;
+    G.pending.unshift({
+      x:p.x, y:p.y, vx:p.vx+spread, vy:Math.max(0.5,p.vy)*0.7, trail:[],
+      weapon:{...w, kind:"normal"}, wind:p.wind, ownerColor:p.ownerColor, ownerId:p.ownerId,
+      alive:true, mirvDone:true,
+    });
+  }
+}
+function handleImpact(x, y, p){
+  if(p.weapon.kind==="roller"){ beginRoll(p, x, y); return; }
+  p.alive=false;
+  detonateByKind(x, y, p.weapon);
+  nextPendingOrSettle();
+}
+// Roller: settle onto the ground and roll toward lower terrain before exploding
+function beginRoll(p, x, y){
+  p.rolling=true;
+  p.x=clamp(x,0,W-1); p.y=G.ground[clamp(Math.round(p.x),0,W-1)];
+  const xi=clamp(Math.round(p.x),0,W-1);
+  // larger ground value == lower on screen == downhill
+  p.rollDir = G.ground[clamp(xi+4,0,W-1)] >= G.ground[clamp(xi-4,0,W-1)] ? 1 : -1;
+  p.rollDist=0; p.maxRoll=p.weapon.maxRoll||300;
+}
+function stepRoller(p){
+  for(let k=0;k<3;k++){
+    if(p.x<=2||p.x>=W-3){ stopRoll(p); return; }
+    const cur=G.ground[clamp(Math.round(p.x),0,W-1)];
+    const nx=clamp(Math.round(p.x+p.rollDir),0,W-1);
+    const nextG=G.ground[nx];
+    if(nextG < cur-1.2){ stopRoll(p); return; } // next cell is uphill -> settled in a valley
+    p.x+=p.rollDir; p.y=G.ground[nx]; p.rollDist++;
+    p.trail.push(p.x,p.y); if(p.trail.length>120) p.trail.splice(0,2);
+    for(const t of G.tanks){ if(t.alive && t.id!==p.ownerId && Math.abs(t.x-p.x)<TANK_R && Math.abs((t.y-8)-p.y)<TANK_R+6){ stopRoll(p); return; } }
+    if(p.rollDist>=p.maxRoll){ stopRoll(p); return; }
+  }
+}
+function stopRoll(p){
+  p.rolling=false; p.alive=false;
+  detonate(p.x, p.y, {...p.weapon, kind:"normal"});
+  nextPendingOrSettle();
 }
 function nextPendingOrSettle(wasMiss){
   if(G.pending && G.pending.length){ G.proj=G.pending.shift(); return; }
@@ -271,6 +443,7 @@ function render(){
     drawTanks();
     drawProjectile();
     drawExplosions();
+    drawFires();
     drawParticles();
   }
   ctx.restore();
@@ -347,16 +520,35 @@ function drawExplosions(){
   ctx.globalAlpha=1;
 }
 function drawParticles(){ for(const p of G.particles){ ctx.globalAlpha=Math.max(0,p.life); ctx.fillStyle=p.col; ctx.fillRect(p.x,p.y,2,2);} ctx.globalAlpha=1; }
+function drawFires(){
+  for(const f of G.fires){ ctx.globalAlpha=Math.max(0,Math.min(1,f.life));
+    const flick=2+Math.random()*4;
+    ctx.fillStyle=Math.random()<0.5?"#ffcf4d":"#ff5d2a";
+    ctx.fillRect(f.x-2, f.y-flick, 4, flick+2);
+  }
+  ctx.globalAlpha=1;
+}
 function roundRect(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
 
 // ---------- HUD ----------
 const el=(id)=>document.getElementById(id);
-function buildWeaponSelect(){ const s=el("weapon"); s.innerHTML=""; for(const w of WEAPONS){ const o=document.createElement("option"); o.value=w.id; o.textContent=w.name; s.appendChild(o);} }
+// weapon dropdown reflects the current tank's owned arsenal (baby always, ∞)
+function rebuildWeaponSelect(t){
+  const s=el("weapon"); if(!s) return;
+  const inv=(t&&t.wallet&&t.wallet.inv)||{};
+  const owned=["baby", ...WEAPONS.filter(w=>w.id!=="baby" && inv[w.id]>0).map(w=>w.id)];
+  if(t && !owned.includes(t.weapon)) t.weapon="baby";
+  s.innerHTML="";
+  for(const id of owned){ const w=weaponById(id); const o=document.createElement("option"); o.value=id;
+    o.textContent = id==="baby" ? `${w.name} (∞)` : `${w.name} ×${inv[id]}`; s.appendChild(o); }
+  s.value=(t&&t.weapon)||"baby";
+}
+function buildWeaponSelect(){ rebuildWeaponSelect(currentTank()); }
 function syncHudFromTank(t){
   if(!t) return;
   el("angle").value=t.angle; el("angleVal").textContent=Math.round(t.angle)+"°";
   el("power").value=t.power; el("powerVal").textContent=Math.round(t.power);
-  el("weapon").value=t.weapon;
+  rebuildWeaponSelect(t);
   updateHud();
 }
 function updateHud(){
@@ -370,6 +562,16 @@ function updateHud(){
   const dis=!myTurn;
   ["angle","power","weapon"].forEach(id=>el(id).disabled=dis);
   document.querySelectorAll(".mini").forEach(b=>b.disabled=dis);
+  // round + cash (always show my own wallet) + fuel (the tank I'm controlling)
+  const mine=myTank();
+  if(el("roundVal")) el("roundVal").textContent=`${G.round}/${G.roundsTotal}`;
+  if(el("cashVal")) el("cashVal").textContent="$"+((mine&&mine.wallet?mine.wallet.cash:0)).toLocaleString();
+  const ctrl = myTurn ? t : mine;
+  const fuel = ctrl ? Math.max(0,Math.round(ctrl.fuel)) : 0;
+  if(el("fuelVal")) el("fuelVal").textContent=fuel;
+  if(el("fuelFill")) el("fuelFill").style.width=(100*fuel/FUEL_MAX)+"%";
+  const canDrive=myTurn && ctrl && ctrl.fuel>0;
+  document.querySelectorAll(".drive").forEach(b=>b.disabled=!canDrive);
   // player cards
   const box=el("players"); box.innerHTML="";
   G.tanks.forEach((t,i)=>{
@@ -410,6 +612,8 @@ function bindControls(){
     syncHudFromTank(t);
   }));
   el("fireBtn").addEventListener("click",doFire);
+  // drive buttons — press-and-hold to keep moving
+  document.querySelectorAll(".drive").forEach(b=>bindHold(b, ()=>drive(+b.dataset.dir)));
   window.addEventListener("keydown",e=>{
     if(G.mode!=="playing"||!isMyTurn()||G.phase!=="aim") return;
     const t=currentTank(); if(!t) return; let h=false;
@@ -417,15 +621,42 @@ function bindControls(){
     if(e.key==="ArrowRight"){t.angle=clamp(t.angle-(e.shiftKey?5:1),0,180);h=true;}
     if(e.key==="ArrowUp"){t.power=clamp(t.power+(e.shiftKey?5:1),0,100);h=true;}
     if(e.key==="ArrowDown"){t.power=clamp(t.power-(e.shiftKey?5:1),0,100);h=true;}
+    if(e.key===","||e.key==="<"){e.preventDefault();drive(-1);return;}
+    if(e.key==="."||e.key===">"){e.preventDefault();drive(1);return;}
     if(e.code==="Space"){e.preventDefault();doFire();return;}
     if(h){e.preventDefault();syncHudFromTank(t);}
   });
 }
+// run fn once on press, then repeat while held (mouse + touch)
+function bindHold(btn, fn){
+  let iv=null;
+  const start=(e)=>{ if(btn.disabled) return; e.preventDefault(); fn(); clearInterval(iv); iv=setInterval(fn,70); };
+  const stop=()=>{ clearInterval(iv); iv=null; };
+  btn.addEventListener("mousedown",start); btn.addEventListener("touchstart",start,{passive:false});
+  ["mouseup","mouseleave","touchend","touchcancel"].forEach(ev=>btn.addEventListener(ev,stop));
+}
 function doFire(){
   if(G.mode!=="playing"||G.phase!=="aim"||!isMyTurn()) return;
   const t=currentTank(); if(!t||!t.alive) return;
-  if(G.online) net.send({type:"fire", angle:t.angle, power:t.power, weapon:t.weapon});
+  // resolve + consume ammo (baby is free/unlimited)
+  const inv=(t.wallet&&t.wallet.inv)||{};
+  if(t.weapon!=="baby" && !(inv[t.weapon]>0)) t.weapon="baby";
+  const wid=t.weapon;
+  if(wid!=="baby" && t.wallet){ inv[wid]--; if(inv[wid]<=0) delete inv[wid]; }
+  if(G.online) net.send({type:"fire", angle:t.angle, power:t.power, weapon:wid, x:t.x});
   startShot(t);
+}
+// drive the active tank; costs 1 fuel per px, blocked by walls + other tanks
+function drive(dir){
+  if(!(G.mode==="playing"&&G.phase==="aim"&&isMyTurn())) return;
+  const t=currentTank(); if(!t||!t.alive||t.fuel<=0) return;
+  const step=Math.min(DRIVE_STEP, t.fuel);
+  let nx=clamp(t.x+dir*step, 18, W-18);
+  for(const o of G.tanks){ if(o!==t && o.alive && Math.abs(o.x-nx)<TANK_R*2){ nx=t.x; break; } }
+  const moved=Math.abs(nx-t.x);
+  if(moved<1) return;
+  t.fuel-=moved; t.x=nx; t.y=G.ground[clamp(Math.round(nx),0,W-1)];
+  updateHud();
 }
 function startShot(t){
   G.phase="flying"; beginShot(t); el("fireBtn").disabled=true;
@@ -457,9 +688,13 @@ function aiPlay(){
   // small imprecision so it's beatable but competent (tighter than the splash radius)
   t.angle=clamp(bestAngle+(Math.random()*2-1)*2.5,0,180);
   t.power=clamp(bestPow+(Math.random()*2-1)*3,5,100);
-  // pick a weapon that can actually reach: bigger blast if the aim is loose
-  const r=Math.random();
-  t.weapon = bestErr>34 ? (r<0.5?"nuke":"missile") : (r<0.5?"missile":r<0.8?"baby":"tri");
+  // pick from owned arsenal; prefer a bigger blast when the aim is loose
+  const inv=(t.wallet&&t.wallet.inv)||{};
+  const owned=WEAPONS.filter(w=>w.id!=="baby" && inv[w.id]>0);
+  if(owned.length && (bestErr>28 || Math.random()<0.6)){
+    owned.sort((a,b)=> (bestErr>28 ? b.radius-a.radius : Math.random()-0.5));
+    t.weapon=owned[0].id; inv[t.weapon]--; if(inv[t.weapon]<=0) delete inv[t.weapon];
+  } else t.weapon="baby";
   syncHudFromTank(t);
   setTimeout(()=>{ if(G.phase==="aim") startShot(t); }, 450);
 }
@@ -477,7 +712,12 @@ function simulateError(t, angle, power, tgt){
 
 // ---------- menu / lobby ----------
 let myName="", pendingRoom="";
-function showScreen(s){ el("menu").classList.toggle("hidden",s!=="menu"); el("lobby").classList.toggle("hidden",s!=="lobby"); el("hud").classList.toggle("hidden",s!=="game"); }
+function showScreen(s){
+  el("menu").classList.toggle("hidden",s!=="menu");
+  el("lobby").classList.toggle("hidden",s!=="lobby");
+  el("hud").classList.toggle("hidden",s!=="game");
+  el("shop").classList.toggle("hidden",s!=="shop");
+}
 function initMenu(){
   el("verTag").textContent="v"+(window.SCORCHED_CONFIG?.version||"1");
   buildWeaponSelect();
@@ -488,7 +728,8 @@ function initMenu(){
   el("nameInput").value=localStorage.getItem("scorched_name")||"";
   el("practiceBtn").addEventListener("click",startPractice);
   el("joinBtn").addEventListener("click",joinOnline);
-  el("startBtn").addEventListener("click",()=>net.send({type:"start"}));
+  el("startBtn").addEventListener("click",()=>net.send({type:"start", rounds:+el("lobbyRounds").value||3}));
+  el("shopReady").addEventListener("click",shopReadyClick);
   el("leaveBtn").addEventListener("click",()=>location.reload());
   el("roomInput").addEventListener("input",e=>e.target.value=e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,""));
   // auto-fill room from URL hash
@@ -502,13 +743,105 @@ function startPractice(){
   localStorage.setItem("scorched_name",myName);
   const players=[{id:"me",name:myName,color:COLORS[0],ai:false}];
   for(let i=1;i<n;i++) players.push({id:"ai"+i,name:"CPU-"+i,color:COLORS[i%COLORS.length],ai:true});
-  G.online=false; G.myId="me"; startGame(hashSeed("local"+n+performance.now()), players, 0, Math.round((Math.random()*2-1)*50));
+  G.online=false; G.myId="me";
+  G.wallets={}; G.wins={}; G.round=1; G.roundsTotal=clamp(+el("localRounds").value||3,1,10);
+  startGame(hashSeed("local"+n+performance.now()), players, 0, Math.round((Math.random()*2-1)*50));
 }
 
 function startGame(seed, players, turn, wind){
   G.seed=seed; genTerrain(seed); placeTanks(players, seed);
-  G.turn=turn; G.wind=wind; G.phase="aim"; G.mode="playing"; G.winner=null; G.explosions=[]; G.particles=[]; G.proj=null; G.pending=[];
+  G.turn=turn; G.wind=wind; G.phase="aim"; G.mode="playing"; G.winner=null;
+  G.explosions=[]; G.particles=[]; G.fires=[]; G.proj=null; G.pending=[];
+  el("roomCode").textContent = G.online ? (net.room||"—") : "practice";
   showScreen("game"); syncHudFromTank(currentTank()); updateHud(); maybeAiTurn();
+}
+
+// ---------- rounds + shop ----------
+function matchWinnerTank(){
+  let best=null, bestW=-1;
+  for(const t of G.tanks){ const w=G.wins[t.id]||0; if(w>bestW){ bestW=w; best=t; } }
+  return best;
+}
+function localRoundEnd(winner){
+  if(winner) G.wins[winner.id]=(G.wins[winner.id]||0)+1;
+  if(G.round<G.roundsTotal) openShop(winner?winner.id:null);
+  else { G.winner=matchWinnerTank(); G.phase="over"; showMatchWinner(); }
+}
+function startNextRoundLocal(){
+  G.round++;
+  const players=G.tanks.map(t=>({id:t.id,name:t.name,color:t.color,ai:t.ai}));
+  const turn=(G.round-1)%players.length;
+  startGame(hashSeed("local"+G.round+"_"+G.seed), players, turn, Math.round((Math.random()*2-1)*50));
+}
+// simple AI shopping: spend down on the biggest affordable specials
+function aiBuy(t){
+  if(!t.wallet) return; let guard=0;
+  while(guard++<8){
+    const affordable=buyableWeapons().filter(w=>w.price<=t.wallet.cash);
+    if(!affordable.length) break;
+    if(Math.random()<0.25) break; // sometimes save up
+    const w=affordable[Math.floor(Math.random()*affordable.length)];
+    t.wallet.cash-=w.price; t.wallet.inv[w.id]=(t.wallet.inv[w.id]||0)+(w.pack||5);
+  }
+}
+function openShop(winnerId){
+  const winner=G.tanks.find(t=>t.id===winnerId);
+  el("shopTitle").textContent = winner ? `${winner.name} wins round ${G.round}` : `Round ${G.round} — draw`;
+  el("shopSub").textContent = `Gear up for round ${Math.min(G.round+1,G.roundsTotal)} of ${G.roundsTotal}`;
+  if(!G.online){ for(const t of G.tanks){ if(t.ai) aiBuy(t); } }
+  renderShop();
+  el("shopReady").disabled=false; el("shopReady").textContent="READY";
+  showScreen("shop");
+}
+function renderShop(){
+  const me=myTank(), inv=(me&&me.wallet&&me.wallet.inv)||{};
+  // scoreboard
+  const sb=el("shopScore"); sb.innerHTML="";
+  G.tanks.slice().sort((a,b)=>(G.wins[b.id]||0)-(G.wins[a.id]||0)).forEach(t=>{
+    const d=document.createElement("div"); d.className="sc-row"+(t.id===G.myId?" me":"");
+    d.innerHTML=`<span class="dot" style="background:${t.color}"></span><span class="nm">${esc(t.name)}</span><span class="w">${G.wins[t.id]||0} ★</span>`;
+    sb.appendChild(d);
+  });
+  el("shopCash").textContent="$"+((me&&me.wallet?me.wallet.cash:0)).toLocaleString();
+  // buy list
+  const list=el("shopList"); list.innerHTML="";
+  for(const w of buyableWeapons()){
+    const own=inv[w.id]||0, afford=me&&me.wallet&&me.wallet.cash>=w.price;
+    const row=document.createElement("div"); row.className="buy-row";
+    row.innerHTML=`<span class="bn">${w.name}</span><span class="bo">${own?("×"+own):""}</span>`+
+      `<button class="buy" data-w="${w.id}" ${afford?"":"disabled"}>$${w.price.toLocaleString()} <small>+${w.pack}</small></button>`;
+    list.appendChild(row);
+  }
+  list.querySelectorAll(".buy").forEach(b=>b.addEventListener("click",()=>buyWeapon(b.dataset.w)));
+}
+function buyWeapon(id){
+  const me=myTank(), w=weaponById(id);
+  if(!me||!me.wallet||me.wallet.cash<w.price) return;
+  me.wallet.cash-=w.price; me.wallet.inv[id]=(me.wallet.inv[id]||0)+(w.pack||5);
+  renderShop();
+}
+function shopReadyClick(){
+  el("shopReady").disabled=true; el("shopReady").textContent="waiting for others…";
+  if(G.online) net.send({type:"ready"});
+  else startNextRoundLocal();
+}
+function showMatchWinner(){
+  const w=G.winner;
+  const mine = w && (w.id===G.myId);
+  const wc=w?(G.wins[w.id]||0):0;
+  flash(w ? `${mine?"🏆 YOU WIN THE MATCH":w.name+" WINS THE MATCH"} (${wc}★)` : "DRAW MATCH", true);
+  el("fireBtn").disabled=true;
+  ["angle","power","weapon"].forEach(id=>el(id).disabled=true);
+  document.querySelectorAll(".mini,.drive").forEach(b=>b.disabled=true);
+  showScreen("game");
+  if(!document.getElementById("againBtn")){
+    const b=document.createElement("button"); b.id="againBtn"; b.textContent="PLAY AGAIN";
+    b.style.cssText="position:absolute;top:58%;left:50%;transform:translateX(-50%);z-index:40;"+
+      "background:var(--accent);color:#1a1200;border:none;padding:12px 30px;border-radius:9px;"+
+      "font-family:var(--mono);font-weight:700;letter-spacing:2px;cursor:pointer;pointer-events:auto;";
+    b.onclick=()=>location.reload();
+    document.getElementById("hud").appendChild(b);
+  }
 }
 
 // ---------- networking ----------
@@ -538,12 +871,29 @@ const net = {
       case "roster": this.players=m.players; this.host=m.players.find(p=>p.id===G.myId)?.host; this.renderLobby(m.players); break;
       case "start":
         G.online=true;
+        G.round=m.round||1; G.roundsTotal=m.roundsTotal||1; G.wins=m.wins||{};
+        if(G.round===1) G.wallets={}; // fresh economy for a new match; later rounds keep it
         startGame(m.seed>>>0, m.players.map(p=>({id:p.id,name:p.name,color:p.color,ai:false})), m.turn, m.wind);
         break;
       case "fire": {
-        // a remote player fired — animate locally with same wind
-        const t=G.tanks.find(x=>x.id===m.by); if(t && G.turn===G.tanks.indexOf(t)){ t.angle=m.angle; t.power=m.power; t.weapon=m.weapon; startShot(t);}
+        // a remote player fired — sync their (possibly driven) position, then animate
+        const t=G.tanks.find(x=>x.id===m.by); if(t && G.turn===G.tanks.indexOf(t)){
+          if(typeof m.x==="number"){ t.x=clamp(m.x,0,W-1); t.y=G.ground[clamp(Math.round(t.x),0,W-1)]; }
+          t.angle=m.angle; t.power=m.power; t.weapon=m.weapon; startShot(t);
+        }
         break; }
+      case "roundover": {
+        if(m.sync) applySnapshot(m.sync);
+        G.wins=m.wins||G.wins; G.round=m.round||G.round; G.roundsTotal=m.roundsTotal||G.roundsTotal;
+        G.proj=null; G.pending=[]; G.explosions=[]; G.fires=[]; G.phase="roundover";
+        openShop(m.winnerId);
+        break; }
+      case "matchover":
+        if(G.phase==="over") break;
+        if(m.sync) applySnapshot(m.sync);
+        G.wins=m.wins||G.wins; G.winner=G.tanks.find(t=>t.id===m.winnerId)||matchWinnerTank();
+        G.phase="over"; showMatchWinner();
+        break;
       case "shotdone": {
         // authoritative snapshot from actor. Cancel any still-animating local
         // projectile so we don't double-apply damage/terrain, then snap.
@@ -574,6 +924,8 @@ const net = {
     for(let i=n;i<max;i++){ const d=document.createElement("div"); d.className="lp empty";
       d.innerHTML=`<span class="dot"></span><span class="nm">empty slot</span>`; box.appendChild(d); }
     const meHost=this.players.find(p=>p.id===G.myId)?.host;
+    el("lobbyRounds").disabled=!meHost;
+    el("roundsHint").textContent = meHost ? "host sets the number of rounds" : "host chooses the number of rounds";
     el("startBtn").classList.toggle("hidden",!meHost || n<2);
     el("lobbyWait").classList.toggle("hidden", !!(meHost && n>=2));
     el("lobbyWait").textContent = n<2
@@ -632,5 +984,5 @@ buildWeaponSelect(); bindControls(); initMenu();
 requestAnimationFrame(loop);
 
 // expose a tiny bit for debugging
-window.__G=G;
+window.__G=G; window.net=net;
 })();

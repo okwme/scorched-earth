@@ -5,6 +5,6 @@ window.SCORCHED_CONFIG = (function () {
   return {
     // Multiplayer relay (fly.io). Overridden to localhost during dev.
     serverUrl: local ? "ws://localhost:8080" : "wss://scorched-relay.fly.dev",
-    version: "1.0.0",
+    version: "1.1.0",
   };
 })();
