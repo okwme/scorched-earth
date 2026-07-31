@@ -181,6 +181,15 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (m.type === "aim") {
+      // live barrel/position updates while the active player is aiming/driving.
+      // Stateless relay to the other players so they see it move in real time.
+      if (!myRoom.started) return;
+      if (myRoom.players[myRoom.turnPtr]?.id !== me.id) return;
+      broadcast(myRoom, { type:"aim", by:me.id, angle:m.angle, power:m.power, x:m.x }, ws);
+      return;
+    }
+
     if (m.type === "fire") {
       // only the current player may fire; relay to others for animation
       if (!myRoom.started) return;

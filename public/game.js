@@ -347,7 +347,18 @@ function loop(now){
   const dt=Math.min(50, now-last); last=now;
   update(dt);
   render();
+  maybeSendAim(now);
   requestAnimationFrame(loop);
+}
+// stream the active player's barrel angle/power/position to opponents while aiming
+let lastAimSent=0, lastAimSig="";
+function maybeSendAim(now){
+  if(!(G.online && G.mode==="playing" && G.phase==="aim" && isMyTurn())) return;
+  const t=currentTank(); if(!t) return;
+  const sig=Math.round(t.angle)+"|"+Math.round(t.power)+"|"+Math.round(t.x);
+  if(sig===lastAimSig || now-lastAimSent<55) return;   // only on change, ~18Hz cap
+  lastAimSent=now; lastAimSig=sig;
+  net.send({type:"aim", angle:t.angle, power:t.power, x:t.x});
 }
 function update(dt){
   // projectile
@@ -361,6 +372,8 @@ function update(dt){
       else if(r.miss) nextPendingOrSettle(true);
     }
   }
+  // wind visuals
+  if(G.mode==="playing"){ windAnimT+=dt; stepWindStreaks(dt); }
   // napalm fires
   updateFires(dt);
   // explosions
@@ -438,7 +451,9 @@ function render(){
   ctx.fillStyle=sky; ctx.fillRect(0,0,W,H);
   drawStars();
   if(G.mode==="playing"){
+    drawWindStreaks();
     drawTerrain();
+    drawWindFlag();
     drawAimPreview();
     drawTanks();
     drawProjectile();
@@ -452,6 +467,55 @@ let starCache=null;
 function drawStars(){
   if(!starCache){ const r=mulberry32(12345); starCache=[]; for(let i=0;i<70;i++) starCache.push([r()*W,r()*H*0.5, r()*1.4+0.3, r()*0.6+0.2]); }
   ctx.save(); for(const s of starCache){ ctx.globalAlpha=s[3]; ctx.fillStyle="#cfe0ff"; ctx.fillRect(s[0],s[1],s[2],s[2]); } ctx.restore();
+}
+// ---- wind visuals: drifting air streaks + a planted pennant ----
+let windStreaks=null, windAnimT=0;
+function stepWindStreaks(dt){
+  if(!windStreaks){ const r=mulberry32(2024); windStreaks=[];
+    for(let i=0;i<70;i++) windStreaks.push({x:r()*W, y:r()*H*0.7, z:0.4+r()*0.6, a:0.25+r()*0.55}); }
+  const w=G.wind||0, f=dt/16;
+  for(const s of windStreaks){
+    s.x += w*s.z*0.9*f;            // horizontal drift tracks wind speed & sign
+    s.y += s.z*0.12*f;             // slow sink so motion never looks on-rails
+    if(s.x>W+40) s.x-=W+80; else if(s.x<-40) s.x+=W+80;
+    if(s.y>H*0.72) s.y-=H*0.72;
+  }
+}
+function drawWindStreaks(){
+  if(!windStreaks) return;
+  const w=G.wind||0, vis=Math.min(1,Math.abs(w)/10), dir=w<0?-1:1;
+  if(vis<=0.02) return;            // dead calm -> empty sky
+  ctx.save(); ctx.strokeStyle="#bcd2f0"; ctx.lineCap="round";
+  for(const s of windStreaks){
+    const len=Math.min(38,Math.abs(w)*s.z*0.55)+1.5;  // longer = faster wind
+    ctx.globalAlpha=s.a*vis*0.7; ctx.lineWidth=Math.max(1,s.z*1.6);
+    ctx.beginPath(); ctx.moveTo(s.x,s.y); ctx.lineTo(s.x-dir*len,s.y); ctx.stroke();
+  }
+  ctx.restore();
+}
+// a flagpole planted at the left of the field: limp when calm, streaming when windy
+function drawWindFlag(){
+  const x0=42, gy=G.ground[x0], topY=gy-58;
+  ctx.save();
+  ctx.strokeStyle="#8a94a6"; ctx.lineWidth=3; ctx.lineCap="round";
+  ctx.beginPath(); ctx.moveTo(x0,gy); ctx.lineTo(x0,topY); ctx.stroke();
+  ctx.fillStyle="#cdd9ff"; ctx.beginPath(); ctx.arc(x0,topY,3,0,Math.PI*2); ctx.fill();
+  const w=G.wind||0, dir=w<0?-1:1, e=Math.min(1,Math.abs(w)/50);  // 0 limp .. 1 straight out
+  const reach=14+e*52, droop=(1-e)*46, N=10;
+  const top=[], bot=[];
+  for(let i=0;i<=N;i++){ const t=i/N;
+    const flutter=Math.sin(windAnimT*0.02+t*7)*(1.5+e*6)*t;
+    const sx=x0+dir*t*reach, sy=topY+t*droop+flutter*(0.6+e), hw=(1-t)*5+1.2;
+    top.push([sx,sy-hw]); bot.push([sx,sy+hw]);
+  }
+  ctx.beginPath(); ctx.moveTo(top[0][0],top[0][1]);
+  for(let i=1;i<=N;i++) ctx.lineTo(top[i][0],top[i][1]);
+  for(let i=N;i>=0;i--) ctx.lineTo(bot[i][0],bot[i][1]);
+  ctx.closePath();
+  const col=ctx.createLinearGradient(x0,topY,x0+dir*reach,topY);
+  col.addColorStop(0,"#ff7a4d"); col.addColorStop(1,"#ffd24d");
+  ctx.fillStyle=col; ctx.fill();
+  ctx.restore();
 }
 function drawTerrain(){
   ctx.beginPath(); ctx.moveTo(0,H);
@@ -477,12 +541,17 @@ function drawTanks(){
     ctx.fillStyle=t.color; roundRect(-TANK_R,-8,TANK_R*2,8,3); ctx.fill();
     ctx.fillStyle="#0c0f16"; roundRect(-TANK_R+2,-6,TANK_R*2-4,4,2); ctx.fill();
     ctx.fillStyle=t.color; ctx.beginPath(); ctx.arc(0,-8,5,Math.PI,0); ctx.fill();
-    // hp bar
-    ctx.fillStyle="#000a"; ctx.fillRect(-14,-24,28,5);
+    // hp bar — below the tank so the barrel & aim tick above stay unobstructed
+    ctx.fillStyle="#000a"; ctx.fillRect(-14,7,28,5);
     ctx.fillStyle=t.health>50?"#5be08a":t.health>25?"#ffcf4d":"#ff5d5d";
-    ctx.fillRect(-13,-23,26*Math.max(0,t.health)/100,3);
-    // name
-    if(G.tanks.length<=6){ ctx.fillStyle="#cdd9ff"; ctx.font="10px monospace"; ctx.textAlign="center"; ctx.fillText(t.name,0,-28); }
+    ctx.fillRect(-13,8,26*Math.max(0,t.health)/100,3);
+    // name — below the hp bar
+    if(G.tanks.length<=6){
+      ctx.font="10px monospace"; ctx.textAlign="center";
+      const tw=ctx.measureText(t.name).width;
+      ctx.fillStyle="rgba(8,11,18,.55)"; roundRect(-tw/2-3,15,tw+6,13,3); ctx.fill();
+      ctx.fillStyle="#cdd9ff"; ctx.fillText(t.name,0,25);
+    }
     ctx.restore();
   }
 }
@@ -901,6 +970,16 @@ const net = {
         if(G.round===1) G.wallets={}; // fresh economy for a new match; later rounds keep it
         startGame(m.seed>>>0, m.players.map(p=>({id:p.id,name:p.name,color:p.color,ai:false})), m.turn, m.wind);
         break;
+      case "aim": {
+        // live barrel/position from the active opponent — mirror it as they aim/drive
+        if(G.phase!=="aim" && G.phase!=="wait") break;
+        const t=G.tanks.find(x=>x.id===m.by);
+        if(t && t.alive && m.by!==G.myId && G.turn===G.tanks.indexOf(t)){
+          if(typeof m.angle==="number") t.angle=clamp(m.angle,0,180);
+          if(typeof m.power==="number") t.power=clamp(m.power,0,100);
+          if(typeof m.x==="number"){ t.x=clamp(m.x,0,W-1); t.y=G.ground[clamp(Math.round(t.x),0,W-1)]; }
+        }
+        break; }
       case "fire": {
         // a remote player fired — sync their (possibly driven) position, then animate
         const t=G.tanks.find(x=>x.id===m.by); if(t && G.turn===G.tanks.indexOf(t)){
