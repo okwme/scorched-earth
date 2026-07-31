@@ -688,10 +688,12 @@ function bindControls(){
   window.addEventListener("keydown",e=>{
     if(G.mode!=="playing"||!isMyTurn()||G.phase!=="aim") return;
     const t=currentTank(); if(!t) return; let h=false;
-    if(e.key==="ArrowLeft"){t.angle=clamp(t.angle+(e.shiftKey?5:1),0,180);h=true;}
-    if(e.key==="ArrowRight"){t.angle=clamp(t.angle-(e.shiftKey?5:1),0,180);h=true;}
-    if(e.key==="ArrowUp"){t.power=clamp(t.power+(e.shiftKey?5:1),0,100);h=true;}
-    if(e.key==="ArrowDown"){t.power=clamp(t.power-(e.shiftKey?5:1),0,100);h=true;}
+    // arrows move fast; hold Shift for a bigger jump, the +/- buttons stay fine (1)
+    const aStep=e.shiftKey?15:4, pStep=e.shiftKey?12:3;
+    if(e.key==="ArrowLeft"){t.angle=clamp(t.angle+aStep,0,180);h=true;}
+    if(e.key==="ArrowRight"){t.angle=clamp(t.angle-aStep,0,180);h=true;}
+    if(e.key==="ArrowUp"){t.power=clamp(t.power+pStep,0,100);h=true;}
+    if(e.key==="ArrowDown"){t.power=clamp(t.power-pStep,0,100);h=true;}
     if(e.key===","||e.key==="<"){e.preventDefault();drive(-1);return;}
     if(e.key==="."||e.key===">"){e.preventDefault();drive(1);return;}
     if(e.code==="Space"){e.preventDefault();doFire();return;}
